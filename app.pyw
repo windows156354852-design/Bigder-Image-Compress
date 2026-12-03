@@ -156,12 +156,15 @@ class App:
         self._thumb_gen = 0
         self._drag_sel: tuple | None = None    # 框選中的狀態
 
-        # 頁簽：第一頁批次壓縮（主畫面），第二頁單張細部比較；右上角是深色／淺色切換
+        # 頁簽：第一頁壓縮（主畫面），第二頁單張細部比較；右上角是深色／淺色切換
         self.tabs = ttk.Notebook(self.root)
         self.tabs.pack(fill="both", expand=True, padx=10, pady=(6, 0))
         self.batch_frame = ttk.Frame(self.tabs)
-        self.single = SquooshView(self.tabs, FONT, FONT_B, get_background=lambda: self.background)
-        self.tabs.add(self.batch_frame, text="批次壓縮")
+        self.quality = tk.IntVar(value=80)       # 兩個頁簽共用同一個品質數值
+        self.single = SquooshView(self.tabs, FONT, FONT_B,
+                                  get_options=lambda: self._options(check_output=False),
+                                  quality_var=self.quality, on_quality=lambda: self._on_quality())
+        self.tabs.add(self.batch_frame, text="壓縮")
         self.tabs.add(self.single, text="單張細部比較")
         self._build()
         self._show_info(self.fmt_combo)
@@ -170,10 +173,8 @@ class App:
         self.theme.listeners.append(self._on_theme)
         self.theme.apply("dark")                 # 再套一次：讓卡片裡的元件換成卡片底色
         self.root.after(150, lambda: TH.set_titlebar(self.root, TH.current() == "dark"))
-        if sys.platform == "win32" and not TH.titlebar_color_supported():
-            self.root.after(400, lambda: self.status.config(
-                text="提示：Windows 10 不支援自訂標題列顏色；想去掉藍色標題列，請到「設定 → 個人化 → 色彩」"
-                     "關閉「在標題列及視窗框線上顯示輔色」", foreground=GRAY))
+        # 切到「單張細部比較」時，抓「壓縮」頁目前的設定重新比較
+        self.tabs.bind("<<NotebookTabChanged>>", lambda _e: self._in_single() and self.single.sync())
         self.root.after(100, self._poll)
 
     # ------------------------------------------------------------------ 介面
@@ -209,7 +210,6 @@ class App:
         ttk.Label(left, text="品質").pack(anchor="w", pady=(10, 0))
         qrow = ttk.Frame(left)
         qrow.pack(fill="x")
-        self.quality = tk.IntVar(value=80)
         self.q_scale = ttk.Scale(qrow, from_=1, to=100, variable=self.quality,
                                  command=lambda _v: self._on_quality())
         self.q_scale.bind("<ButtonRelease-1>", lambda _e: self._invalidate_estimates())

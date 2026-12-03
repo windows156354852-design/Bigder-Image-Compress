@@ -2,10 +2,12 @@
 「單張細部比較」頁簽：並排雙畫面
 
 畫面組成：
-  - 左右兩個畫面，顯示同一張圖，各自套用自己的壓縮設定
+  - 左邊是原圖，右邊是用「壓縮」頁簽的設定壓出來的結果
+  - 格式、尺寸、目標大小都跟「壓縮」頁同步（這裡只顯示，不調整）
+  - 品質可以在這裡調，而且跟「壓縮」頁的品質滑桿是同一個數值，改一邊另一邊跟著變
   - 兩個畫面同步：在任一邊拖曳，兩邊一起移動；滾輪縮放，兩邊一起放大縮小
   - 滑鼠在一邊移動時，另一邊同樣位置會出現十字標記，方便對照
-  - 每個畫面下方有自己的設定面板（格式、尺寸、品質），即時顯示壓縮後大小
+  - 畫面下方用同樣的欄位排出「格式／尺寸／大小／節省」，左右一眼就能比
 
 座標的想法（看不懂可以跳過）：
   兩個畫面共用「放大倍率 zoom」和「畫面左上角對應到原圖哪一點 (ox, oy)」，
@@ -20,20 +22,20 @@ import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from typing import Optional
+from typing import Callable, Optional
 
 from PIL import Image, ImageTk
 
 import compressor as C
 import theme as TH
 
-ORIGINAL = C.Choice("orig", "原圖", "完全沒有壓縮", "檔案最大", "當作比較基準", 0)
-SIDE_FORMATS: list[C.Choice] = [ORIGINAL] + [c for c in C.FORMAT_CHOICES if c.key != "keep"]
-SIZE_FIXED = [(c, v) for c, v in C.SIZE_CHOICES if c.key not in C.SIZE_INPUT_KEYS]
-SIZE_MAP = {c.label: v for c, v in SIZE_FIXED}
+FMT_NAME = {"jpg": "JPG", "png": "PNG", "png8": "PNG（減色）", "webp": "WebP", "avif": "AVIF"}
+SRC_NAME = {"JPEG": "JPG", "MPO": "JPG", "PNG": "PNG", "WEBP": "WebP", "AVIF": "AVIF", "HEIF": "HEIC",
+            "GIF": "GIF", "BMP": "BMP", "TIFF": "TIFF"}
 
 GREEN, ORANGE, GRAY = (TH.role_colors("dark")[k] for k in ("GREEN", "ORANGE", "GRAY"))   # 由主程式依主題更新
 DEBOUNCE_MS = 350
+INFO_KEYS = (("fmt", "格式"), ("dim", "尺寸"), ("size", "大小"), ("save", "節省"))
 
 
 def to_display(img: Image.Image) -> Image.Image:
@@ -71,105 +73,82 @@ class Side:
 
 
 class SidePanel(ttk.Frame):
-    """畫面下方的設定面板（橫向排列，不擋住圖片）。"""
+    """畫面下方的資訊面板。左右用同樣的欄位排列，方便直接對照。"""
 
-    def __init__(self, parent, view: "SquooshView", side: str, default_fmt: str, default_q: int) -> None:
+    def __init__(self, parent, view: "SquooshView", side: str) -> None:
         super().__init__(parent, padding=(12, 8), style="Panel.TFrame")
         self.view, self.side = view, side
-        self.columnconfigure(1, weight=1)
-        self.columnconfigure(3, weight=1)
+        for c in range(4):
+            self.columnconfigure(c, weight=1, uniform="info")
 
-        ttk.Label(self, text="格式").grid(row=0, column=0, sticky="w")
-        self.fmt = ttk.Combobox(self, state="readonly", width=14, values=[c.label for c in SIDE_FORMATS])
-        self.fmt.current(next(i for i, c in enumerate(SIDE_FORMATS) if c.key == default_fmt))
-        self.fmt.grid(row=0, column=1, sticky="ew", padx=(4, 10))
-        self.fmt.bind("<<ComboboxSelected>>", lambda _e: self._changed(now=True))
-
-        ttk.Label(self, text="尺寸").grid(row=0, column=2, sticky="w")
-        self.size = ttk.Combobox(self, state="readonly", width=28, values=[c.label for c, _ in SIZE_FIXED])
-        self.size.current(0)
-        self.size.grid(row=0, column=3, sticky="ew", padx=(4, 0))
-        self.size.bind("<<ComboboxSelected>>", lambda _e: self._changed(now=True))
-
-        ttk.Label(self, text="品質").grid(row=1, column=0, sticky="w", pady=(6, 0))
+        # 第一列：品質（右邊可調，跟「壓縮」頁同步；左邊是原圖，不適用）
         qrow = ttk.Frame(self)
-        qrow.grid(row=1, column=1, columnspan=3, sticky="ew", pady=(6, 0))
-        self.q = tk.IntVar(value=default_q)
-        self.q_scale = ttk.Scale(qrow, from_=1, to=100, variable=self.q, command=lambda _v: self._changed())
-        self.q_scale.pack(side="left", fill="x", expand=True, padx=(4, 6))
-        self.q_label = ttk.Label(qrow, text=str(default_q))
-        self.q_label.pack(side="left")
-
-        self.pros = ttk.Label(self, text="", foreground=GREEN)
-        self.pros.grid(row=2, column=0, columnspan=4, sticky="w", pady=(4, 0))
-        self.cons = ttk.Label(self, text="", foreground=ORANGE)
-        self.cons.grid(row=3, column=0, columnspan=4, sticky="w")
-
-        bottom = ttk.Frame(self)
-        bottom.grid(row=4, column=0, columnspan=4, sticky="ew", pady=(6, 0))
-        self.result = ttk.Label(bottom, text="", font=view.font_big)
-        self.result.pack(side="left")
-        self.save_btn = ttk.Button(bottom, text="儲存這個版本", command=lambda: view.save_side(side))
-        self.save_btn.pack(side="right")
-        self.bind("<Configure>", lambda e: self._wrap(e.width))
-        self._refresh_static()
-
-    def _wrap(self, width: int) -> None:
-        for lbl in (self.pros, self.cons):
-            lbl.config(wraplength=max(width - 20, 100))
-
-    def choice(self) -> C.Choice:
-        return SIDE_FORMATS[self.fmt.current()]
-
-    def options(self) -> Optional[C.Options]:
-        ch = self.choice()
-        if ch.key == "orig":
-            return None
-        return C.Options(fmt=ch.key, quality=int(self.q.get()),
-                         max_long_edge=SIZE_MAP[self.size.get()], strip_exif=True,
-                         background=tuple(self.view.get_background()))
-
-    def describe(self) -> str:
-        ch = self.choice()
-        if ch.key == "orig":
-            return "原圖"
-        parts = [ch.label]
-        if ch.key in C.LOSSY:
-            parts.append(f"品質 {int(self.q.get())}")
-        if SIZE_MAP[self.size.get()]:
-            parts.append(self.size.get())
-        return "　".join(parts)
-
-    def _refresh_static(self) -> None:
-        q = int(float(self.q.get()))
-        self.q.set(q)
-        ch = self.choice()
-        self.pros.config(text=f"優勢：{ch.pros}")
-        self.cons.config(text=f"劣勢：{ch.cons}")
-        lossy = ch.key in C.LOSSY
-        # 不需要品質的格式（原圖、PNG）：收起滑桿，不用「停用」狀態（停用的圖片滑桿畫起來不好看）
-        if lossy:
-            if not self.q_scale.winfo_manager():
-                self.q_scale.pack(side="left", fill="x", expand=True, padx=(4, 6), before=self.q_label)
-            self.q_label.config(text=str(q), foreground="")
+        qrow.grid(row=0, column=0, columnspan=4, sticky="ew")
+        ttk.Label(qrow, text="品質", foreground=GRAY).pack(side="left")
+        self.q_label = ttk.Label(qrow, text="", width=4, anchor="e")
+        self.q_scale: Optional[ttk.Scale] = None
+        if side == "R":
+            self.q_scale = ttk.Scale(qrow, from_=1, to=100, variable=view.quality_var,
+                                     command=lambda _v: view.quality_moved())
+            self.q_label.pack(side="right")
+            self.q_scale.pack(side="left", fill="x", expand=True, padx=(8, 6))
         else:
-            self.q_scale.pack_forget()
-            self.q_label.config(text="此格式不適用", foreground=GRAY)
-        self.size.state(["!disabled"] if ch.key != "orig" else ["disabled"])
+            self.q_label.config(text="原圖，不壓縮", width=0, anchor="w", foreground=GRAY)
+            self.q_label.pack(side="left", padx=(8, 0))
 
-    def _changed(self, now: bool = False) -> None:
-        self._refresh_static()
-        self.view.request_encode(self.side, delay=0 if now else DEBOUNCE_MS)
+        # 第二、三列：格式／尺寸／大小／節省（標題一列、數值一列）
+        self.values: dict[str, ttk.Label] = {}
+        for col, (key, title) in enumerate(INFO_KEYS):
+            ttk.Label(self, text=title, foreground=GRAY).grid(row=1, column=col, sticky="w", pady=(8, 0))
+            v = ttk.Label(self, text="—", font=view.font_big if key in ("size", "save") else view.font_b)
+            v.grid(row=2, column=col, sticky="w")
+            self.values[key] = v
+
+        # 第四列：備註（例如「品質降到最低仍超過目標大小」）＋儲存按鈕
+        bottom = ttk.Frame(self)
+        bottom.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(6, 0))
+        self.note = ttk.Label(bottom, text="", foreground=GRAY)
+        self.note.pack(side="left", fill="x", expand=True)
+        self.save_btn: Optional[ttk.Button] = None
+        if side == "R":
+            self.save_btn = ttk.Button(bottom, text="儲存這個版本", command=lambda: view.save_side(side))
+            self.save_btn.pack(side="right")
+            self.save_btn.state(["disabled"])
+        self.bind("<Configure>", lambda e: self.note.config(wraplength=max(e.width - 160, 100)))
+
+    def show_quality(self, text: str, slider: bool) -> None:
+        """右邊：有損格式顯示滑桿；PNG 這類無損格式收起滑桿。"""
+        if self.q_scale is None:
+            return
+        if slider and not self.q_scale.winfo_manager():
+            self.q_label.pack_forget()
+            self.q_label.pack(side="right")
+            self.q_scale.pack(side="left", fill="x", expand=True, padx=(8, 6))
+        elif not slider:
+            self.q_scale.pack_forget()
+            self.q_label.pack_forget()
+            self.q_label.pack(side="left", padx=(8, 0))     # 說明文字靠左，緊接在「品質」後面
+        self.q_label.config(text=text, width=4 if slider else 0, anchor="e" if slider else "w",
+                            foreground="" if slider else GRAY)
+
+    def set_info(self, fmt="—", dim="—", size="—", save="—", save_color="", note="", note_color="") -> None:
+        for key, text in (("fmt", fmt), ("dim", dim), ("size", size), ("save", save)):
+            self.values[key].config(text=text, foreground=save_color if key == "save" else "")
+        self.note.config(text=note, foreground=note_color or GRAY)
 
     def show_result(self, text: str, color: str = "") -> None:
-        self.result.config(text=text, foreground=color)
+        """計算中／失敗這類狀態：顯示在「大小」欄。"""
+        self.values["size"].config(text=text, foreground=color)
 
 
 class SquooshView(ttk.Frame):
-    def __init__(self, parent, font, font_b, get_background=None) -> None:
+    def __init__(self, parent, font, font_b, get_options: Optional[Callable[[], C.Options]] = None,
+                 quality_var: Optional[tk.IntVar] = None, on_quality: Optional[Callable[[], None]] = None) -> None:
         super().__init__(parent)
-        # 透明背景轉 JPG 時用的底色：跟批次頁簽的「透明轉 JPG 背景色」同步
-        self.get_background = get_background or (lambda: (255, 255, 255))
+        # 壓縮設定從「壓縮」頁簽取得；品質用同一個變數，兩頁自動同步
+        self.get_options = get_options or (lambda: C.Options(fmt="webp"))
+        self.quality_var = quality_var or tk.IntVar(value=80)
+        self.on_quality = on_quality or (lambda: None)
         self.font, self.font_b = font, font_b
         self.font_big = (font[0], 13, "bold")
         self.q: queue.Queue = queue.Queue()
@@ -179,6 +158,7 @@ class SquooshView(ttk.Frame):
         self.orig_w = self.orig_h = 1
         self._orig_disp: Optional[Image.Image] = None
         self._orig_pyr: list = []
+        self._last_key: Optional[tuple] = None        # 上次壓縮用的設定，沒變就不重算
         self.sides = {"L": Side(), "R": Side()}
         self.zoom = 1.0
         self.ox = self.oy = 0.0
@@ -188,7 +168,7 @@ class SquooshView(ttk.Frame):
         self._checker: dict[tuple[int, int], Image.Image] = {}
         self._photos: dict[str, ImageTk.PhotoImage] = {}
         self._redraw_pending = False
-        self._after_ids: dict[str, Optional[str]] = {"L": None, "R": None}
+        self._after_id: Optional[str] = None
 
         # 上方工具列
         bar = ttk.Frame(self, padding=(10, 6))
@@ -202,9 +182,9 @@ class SquooshView(ttk.Frame):
         self.zoom_label.pack(side="left")
         self.file_label = ttk.Label(bar, text="", foreground=GRAY)
         self.file_label.pack(side="left", padx=10)
-        ttk.Label(bar, text="兩邊同步｜拖曳移動｜滾輪縮放", foreground=GRAY).pack(side="right")
+        ttk.Label(bar, text="格式、尺寸跟「壓縮」頁同步｜拖曳移動｜滾輪縮放", foreground=GRAY).pack(side="right")
 
-        # 左右兩欄：上面畫面、下面設定
+        # 左右兩欄：上面畫面、下面資訊
         body = ttk.Frame(self, padding=(6, 0, 6, 6))
         body.pack(fill="both", expand=True)
         body.columnconfigure(0, weight=1, uniform="col")
@@ -212,31 +192,73 @@ class SquooshView(ttk.Frame):
         body.rowconfigure(0, weight=1)
         self.canvases: dict[str, tk.Canvas] = {}
         self.panels: dict[str, SidePanel] = {}
-        for col, (side, fmt) in enumerate((("L", "orig"), ("R", "webp"))):
-            box = ttk.Frame(body)
-            box.grid(row=0, column=col, sticky="nsew", padx=3)
-            cv = tk.Canvas(box, bg=TH.palette()["canvas"], highlightthickness=0, cursor="fleur")
-            cv.pack(fill="both", expand=True)
-            panel = SidePanel(box, self, side, fmt, 75)
-            panel.pack(fill="x", pady=(6, 0))
+        # 畫面在第 0 列、資訊在第 1 列：左右資訊高度不同時，兩邊畫面仍然一樣大
+        for col, side in enumerate(("L", "R")):
+            cv = tk.Canvas(body, bg=TH.palette()["canvas"], highlightthickness=0, cursor="fleur")
+            cv.grid(row=0, column=col, sticky="nsew", padx=3)
+            panel = SidePanel(body, self, side)
+            panel.grid(row=1, column=col, sticky="nsew", padx=3, pady=(6, 0))
             self.canvases[side], self.panels[side] = cv, panel
             self._bind_canvas(cv, side)
+        self.sides["L"].caption = "原圖"     # 右邊的設定等切到這個頁簽（sync）或開圖時才去抓
         self.after(80, self._poll)
         self.redraw()
 
+    # ------------------------------------------------------------------ 跟「壓縮」頁同步
+    def _current_options(self) -> tuple[Optional[C.Options], str]:
+        try:
+            return self.get_options(), ""
+        except ValueError as e:
+            return None, str(e)
+
+    def _describe(self, opts: C.Options, out_fmt: Optional[str] = None) -> str:
+        fmt = out_fmt or ("" if opts.fmt == "keep" else opts.fmt)
+        parts = [FMT_NAME.get(fmt, "維持原格式") + ("（維持原格式）" if opts.fmt == "keep" and fmt else "")]
+        if fmt in C.LOSSY or (not fmt and opts.fmt == "keep"):
+            parts.append(f"品質 {int(self.quality_var.get())}" + ("（上限）" if opts.target_kb else ""))
+        if opts.target_kb:
+            parts.append(f"目標 {opts.target_kb} KB 以下")
+        return "　".join(parts)
+
+    def _refresh_quality_row(self, opts: Optional[C.Options], out_fmt: Optional[str] = None) -> None:
+        panel = self.panels["R"]
+        q = int(float(self.quality_var.get()))
+        if opts is None:
+            panel.show_quality(str(q), True)
+            return
+        fmt = out_fmt or opts.fmt
+        if fmt in ("png",):
+            panel.show_quality("PNG 是無損格式，品質不影響它", False)
+        else:
+            panel.show_quality(str(q), True)
+
+    def sync(self) -> None:
+        """切到這個頁簽、或「壓縮」頁的設定改了：設定有變才重新壓縮。"""
+        opts, err = self._current_options()
+        self._refresh_quality_row(opts)
+        if opts is None:
+            self.panels["R"].set_info(note=f"「壓縮」頁的設定有誤：{err}", note_color=ORANGE)
+            self._last_key = None
+            return
+        key = opts.encode_key()
+        if key != self._last_key or self.sides["R"].image is None:
+            self.request_encode(delay=0)
+
+    def quality_moved(self) -> None:
+        """右邊的品質滑桿動了：通知「壓縮」頁更新文字，然後重新壓縮。"""
+        self.quality_var.set(int(float(self.quality_var.get())))
+        self.on_quality()
+        self._refresh_quality_row(self._current_options()[0], self.sides["R"].fmt if self.sides["R"].data else None)
+        self.request_encode(delay=DEBOUNCE_MS)
+
     def refresh_background(self) -> None:
-        """批次頁簽改了「透明轉 JPG 背景色」：輸出 JPG 的那一邊重新壓縮。"""
-        for side, panel in self.panels.items():
-            if panel.choice().key == "jpg":
-                self.request_encode(side, delay=0)
+        """「壓縮」頁改了「透明轉 JPG 背景色」：重新壓縮。"""
+        self.request_encode(delay=0)
 
     def on_theme(self, _name: str) -> None:
         bg = TH.palette()["canvas"]
         for cv in self.canvases.values():
             cv.configure(bg=bg)
-        for side, panel in self.panels.items():
-            col = panel.result.cget("foreground")
-            panel.show_result(panel.result.cget("text"), col)
         self.redraw()
 
     def _bind_canvas(self, cv: tk.Canvas, side: str) -> None:
@@ -288,35 +310,39 @@ class SquooshView(ttk.Frame):
         self.src_size = path.stat().st_size
         self.orig_w, self.orig_h = disp.size
         self._orig_disp, self._orig_pyr = disp, pyr
-        self.file_label.config(text=f"{path.name}　{self.orig_w}×{self.orig_h}　{C.human_size(self.src_size)}")
-        for s in ("L", "R"):
-            self.sides[s].image = None
-            self.request_encode(s, delay=0)
+        self.file_label.config(text=path.name)
+        left = self.sides["L"]
+        left.image, left.pyramid = disp, pyr
+        src_fmt = img.info.get("_src_format", "")
+        self.panels["L"].set_info(fmt=SRC_NAME.get(src_fmt, src_fmt or "—"),
+                                  dim=f"{img.width} × {img.height}", size=C.human_size(self.src_size),
+                                  save="—")
+        self.sides["R"].image = None
+        self._last_key = None
+        self.request_encode(delay=0)
         self.fit()
 
-    # ------------------------------------------------------------------ 背景壓縮
-    def request_encode(self, side: str, delay: int) -> None:
+    # ------------------------------------------------------------------ 背景壓縮（只有右邊）
+    def request_encode(self, delay: int) -> None:
         """設定一改就排一次壓縮；短時間內連續改，只算最後一次。"""
-        if self._after_ids[side]:
-            self.after_cancel(self._after_ids[side])
-        self._after_ids[side] = self.after(delay, lambda: self._start_encode(side))
+        if self._after_id:
+            self.after_cancel(self._after_id)
+        self._after_id = self.after(delay, self._start_encode)
 
-    def _start_encode(self, side: str) -> None:
-        self._after_ids[side] = None
-        st, panel = self.sides[side], self.panels[side]
+    def _start_encode(self) -> None:
+        self._after_id = None
+        st, panel = self.sides["R"], self.panels["R"]
+        opts, err = self._current_options()
+        if opts is None:
+            panel.set_info(note=f"「壓縮」頁的設定有誤：{err}", note_color=ORANGE)
+            return
         st.cancel.set()                      # 叫舊的計算停下來
         st.cancel = threading.Event()
         st.gen += 1
         gen, cancel = st.gen, st.cancel
-        st.caption = panel.describe()
+        st.caption = self._describe(opts)
+        self._last_key = opts.encode_key()
         if self.orig is None:
-            return
-        opts = panel.options()
-        if opts is None:                     # 原圖
-            st.fmt, st.data = "orig", None
-            st.image, st.pyramid = self._orig_disp, self._orig_pyr
-            panel.show_result(f"原圖 {C.human_size(self.src_size)}")
-            panel.save_btn.state(["disabled"])
             self.redraw()
             return
         panel.show_result("計算中…", GRAY)
@@ -328,24 +354,32 @@ class SquooshView(ttk.Frame):
                 enc = C.build(img, opts, cancel)
                 with Image.open(io.BytesIO(enc.data)) as im:
                     im.load()
+                    size = im.size
                     disp = to_display(im)
-                self.q.put(("encoded", side, gen, enc, disp, make_pyramid(disp)))
+                self.q.put(("encoded", gen, opts, enc, size, disp, make_pyramid(disp)))
             except C.Cancelled:
                 pass
             except Exception as e:
-                self.q.put(("encode_error", side, gen, str(e)))
+                self.q.put(("encode_error", gen, str(e)))
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _encoded(self, side: str, gen: int, enc: C.Encoded, disp, pyr) -> None:
-        st, panel = self.sides[side], self.panels[side]
+    def _encoded(self, gen: int, opts: C.Options, enc: C.Encoded, size, disp, pyr) -> None:
+        st, panel = self.sides["R"], self.panels["R"]
         if gen != st.gen:
             return
         st.image, st.pyramid, st.data, st.fmt = disp, pyr, enc.data, enc.out_fmt
+        st.caption = self._describe(opts, enc.out_fmt)
+        self._refresh_quality_row(opts, enc.out_fmt)
         n = len(enc.data)
         ratio = 1 - n / self.src_size if self.src_size else 0
-        arrow = f"↓{ratio * 100:.0f}%" if ratio >= 0 else f"↑{-ratio * 100:.0f}%"
-        panel.show_result(f"{C.human_size(n)}  {arrow}", GREEN if ratio >= 0 else ORANGE)
+        save = f"↓ {ratio * 100:.0f}%" if ratio >= 0 else f"↑ {-ratio * 100:.0f}%（變大）"
+        notes = list(enc.notes)
+        if opts.target_kb and enc.quality is not None:
+            notes.insert(0, f"為了符合目標大小，實際用品質 {enc.quality}")
+        panel.set_info(fmt=FMT_NAME.get(enc.out_fmt, enc.out_fmt), dim=f"{size[0]} × {size[1]}",
+                       size=C.human_size(n), save=save, save_color=GREEN if ratio >= 0 else ORANGE,
+                       note="；".join(notes), note_color=ORANGE if enc.notes else GRAY)
         panel.save_btn.state(["!disabled"])
         self.redraw()
 
@@ -366,10 +400,10 @@ class SquooshView(ttk.Frame):
                 elif kind == "encoded":
                     self._encoded(*msg[1:])
                 elif kind == "encode_error":
-                    _, side, gen, err = msg
-                    if gen == self.sides[side].gen:
-                        self.panels[side].show_result("失敗", ORANGE)
-                        messagebox.showwarning("壓縮失敗", err)
+                    _, gen, err = msg
+                    if gen == self.sides["R"].gen:
+                        self.panels["R"].show_result("失敗", ORANGE)
+                        self.panels["R"].note.config(text=err, foreground=ORANGE)
                 elif kind == "large":
                     if messagebox.askyesno("圖片很大", "這張圖超過約 8900 萬像素，會用到大量記憶體，確定要開啟嗎？"):
                         self.load(msg[1], allow_large=True)

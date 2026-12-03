@@ -359,14 +359,19 @@ class ThemeManager:
             "active": tab(p["hover"], p["muted"]),
             "selected": tab(p["panel"], p["accent"], 2),
         }, border=(10, 10), sticky="nsew")
+        # tabmargins 上方留 8px：選取中的頁籤會往上、往左右「長大」（expand），沒選的看起來就比較小
         s.configure("TNotebook", background=p["bg"], bordercolor=p["bg"], lightcolor=p["bg"],
-                    darkcolor=p["bg"], tabmargins=(0, 2, 0, 6), borderwidth=0)
+                    darkcolor=p["bg"], tabmargins=(4, 10, 4, 6), borderwidth=0)
         s.layout("TNotebook.Tab", [(el, {"sticky": "nswe", "children": [
             ("Notebook.padding", {"side": "top", "sticky": "nswe", "children": [
                 ("Notebook.label", {"side": "top", "sticky": ""})]})]})])
-        s.configure("TNotebook.Tab", background=p["bg"], foreground=p["muted"], padding=(20, 7), font=self.font_b)
+        small = (self.font_b[0], max(self.font_b[1] - 1, 9))
+        big = (self.font_b[0], self.font_b[1] + 2, "bold")
+        s.configure("TNotebook.Tab", background=p["bg"], foreground=p["muted"], padding=(14, 4), font=small)
         s.map("TNotebook.Tab", background=[("selected", p["panel"]), ("active", p["hover"])],
-              foreground=[("selected", p["text"]), ("active", p["text"])])
+              foreground=[("selected", p["text"]), ("active", p["text"])],
+              font=[("selected", big)], padding=[("selected", (22, 4))],
+              expand=[("selected", (4, 10, 4, 0))])
 
     def _scrollbar(self, p):
         s = self.style

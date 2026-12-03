@@ -126,7 +126,8 @@ class SidePanel(ttk.Frame):
         if ch.key == "orig":
             return None
         return C.Options(fmt=ch.key, quality=int(self.q.get()),
-                         max_long_edge=SIZE_MAP[self.size.get()], strip_exif=True)
+                         max_long_edge=SIZE_MAP[self.size.get()], strip_exif=True,
+                         background=tuple(self.view.get_background()))
 
     def describe(self) -> str:
         ch = self.choice()
@@ -165,8 +166,10 @@ class SidePanel(ttk.Frame):
 
 
 class SquooshView(ttk.Frame):
-    def __init__(self, parent, font, font_b) -> None:
+    def __init__(self, parent, font, font_b, get_background=None) -> None:
         super().__init__(parent)
+        # 透明背景轉 JPG 時用的底色：跟批次頁簽的「透明轉 JPG 背景色」同步
+        self.get_background = get_background or (lambda: (255, 255, 255))
         self.font, self.font_b = font, font_b
         self.font_big = (font[0], 13, "bold")
         self.q: queue.Queue = queue.Queue()
@@ -220,6 +223,12 @@ class SquooshView(ttk.Frame):
             self._bind_canvas(cv, side)
         self.after(80, self._poll)
         self.redraw()
+
+    def refresh_background(self) -> None:
+        """批次頁簽改了「透明轉 JPG 背景色」：輸出 JPG 的那一邊重新壓縮。"""
+        for side, panel in self.panels.items():
+            if panel.choice().key == "jpg":
+                self.request_encode(side, delay=0)
 
     def on_theme(self, _name: str) -> None:
         bg = TH.palette()["canvas"]

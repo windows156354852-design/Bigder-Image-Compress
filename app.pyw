@@ -125,7 +125,7 @@ class App:
         self.tabs = ttk.Notebook(self.root)
         self.tabs.pack(fill="both", expand=True, padx=10, pady=(6, 0))
         self.batch_frame = ttk.Frame(self.tabs)
-        self.single = SquooshView(self.tabs, FONT, FONT_B)
+        self.single = SquooshView(self.tabs, FONT, FONT_B, get_background=lambda: self.background)
         self.tabs.add(self.batch_frame, text="批次壓縮")
         self.tabs.add(self.single, text="單張細部比較")
         self._build()
@@ -134,6 +134,7 @@ class App:
         self.theme_toggle.place(relx=1.0, x=-18, y=12, anchor="ne")
         self.theme.listeners.append(self._on_theme)
         self.theme.apply("dark")                 # 再套一次：讓卡片裡的元件換成卡片底色
+        self.root.after(150, lambda: TH.set_titlebar(self.root, TH.current() == "dark"))
         self.root.after(100, self._poll)
 
     # ------------------------------------------------------------------ 介面
@@ -371,6 +372,7 @@ class App:
             self.background = tuple(int(v) for v in color[0])  # type: ignore
             self.bg_swatch.config(bg=color[1])
             self._invalidate_estimates()
+            self.single.refresh_background()      # 單張細部比較的 JPG 預覽也換成新背景色
 
     # ------------------------------------------------------------------ 加入檔案
     def _in_single(self) -> bool:

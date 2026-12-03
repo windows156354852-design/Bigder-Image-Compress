@@ -23,7 +23,7 @@ THEMES: dict[str, dict[str, str]] = {
     "dark": {
         "bg": "#181C20",            # 主視窗底色
         "panel": "#20252B",         # 面板、卡片
-        "border": "#2F363F",        # 1px 邊框
+        "border": "#3B4450",        # 1px 邊框（比原本 #2F363F 亮一點，卡片輪廓比較清楚）
         "input": "#282E36",         # 輸入框、下拉選單
         "text": "#F0F4F8",          # 主要文字
         "muted": "#8E9BAE",         # 次要說明文字
@@ -39,8 +39,8 @@ THEMES: dict[str, dict[str, str]] = {
         "press": "#323A44",
         "disabled_bg": "#1C2126",
         "disabled_fg": "#4E5967",
-        "disabled_border": "#272D35",
-        "heading": "#252B32",       # 清單標題列
+        "disabled_border": "#2E353E",
+        "heading": "#272D35",       # 清單標題列
         "select": "#173B63",        # 清單選取列
         "select_fg": "#F0F4F8",
         "canvas": "#14171B",        # 單張比較畫布
@@ -448,19 +448,39 @@ class ThemeManager:
 # Windows：深色標題列＋圓角視窗
 # ---------------------------------------------------------------------------
 
+def _colorref(hex_color: str) -> int:
+    """#RRGGBB → Windows 用的 0x00BBGGRR。"""
+    r, g, b, _ = _rgba(hex_color)
+    return (b << 16) | (g << 8) | r
+
+
 def set_titlebar(win: tk.Misc, dark: bool) -> None:
+    """Windows 標題列跟著主題變色，讓標題列和視窗看起來是一整塊。
+    Windows 11：直接指定標題列底色、文字色、外框色（不受「在標題列顯示輔色」影響）。
+    Windows 10：只能切換深色／淺色標題列。"""
     if sys.platform != "win32":
         return
     try:
         import ctypes
         win.update_idletasks()
+        dwm = ctypes.windll.dwmapi
         hwnd = ctypes.windll.user32.GetParent(win.winfo_id()) or win.winfo_id()
-        val = ctypes.c_int(1 if dark else 0)
-        for attr in (20, 19):          # DWMWA_USE_IMMERSIVE_DARK_MODE（新舊版編號）
-            if ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(val), 4) == 0:
+
+        def setattr_(attr: int, value: int) -> int:
+            v = ctypes.c_int(value)
+            return dwm.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(v), ctypes.sizeof(v))
+
+        for attr in (20, 19):                         # DWMWA_USE_IMMERSIVE_DARK_MODE（新舊版編號）
+            if setattr_(attr, 1 if dark else 0) == 0:
                 break
-        corner = ctypes.c_int(2)       # DWMWA_WINDOW_CORNER_PREFERENCE = 33，2＝圓角（Windows 11）
-        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(corner), 4)
+        p = palette("dark" if dark else "light")
+        setattr_(35, _colorref(p["bg"]))              # DWMWA_CAPTION_COLOR：標題列底色
+        setattr_(36, _colorref(p["text"]))            # DWMWA_TEXT_COLOR：標題文字
+        setattr_(34, _colorref(p["border"]))          # DWMWA_BORDER_COLOR：視窗外框
+        setattr_(33, 2)                               # DWMWA_WINDOW_CORNER_PREFERENCE：圓角
+        # 通知 Windows 重畫外框，切換主題時標題列才會馬上變色
+        SWP = 0x0001 | 0x0002 | 0x0004 | 0x0020       # NOSIZE | NOMOVE | NOZORDER | FRAMECHANGED
+        ctypes.windll.user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP)
     except Exception:
         pass
 

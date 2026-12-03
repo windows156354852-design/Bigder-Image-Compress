@@ -79,7 +79,7 @@ class App:
         self.root = TkinterDnD.Tk() if DND_OK else tk.Tk()
         self.root.title(f"{APP_NAME} v{VERSION}  —  Bigder 製作")
         self.root.geometry("1340x820")
-        self.root.minsize(1120, 680)
+        self.root.minsize(900, 520)
         self.root.option_add("*Font", FONT)
         style = ttk.Style(self.root)
         style.configure("Treeview", rowheight=26)
@@ -115,8 +115,11 @@ class App:
 
     # ------------------------------------------------------------------ 介面
     def _build(self) -> None:
+        # 先建立底部（進度＋按鈕）並固定在最下面，視窗縮小時按鈕不會被切掉
+        self._bottom = ttk.Frame(self.batch_frame, padding=(10, 0, 10, 10))
+        self._bottom.pack(side="bottom", fill="x")
         top = ttk.Frame(self.batch_frame, padding=10)
-        top.pack(fill="both", expand=True)
+        top.pack(side="top", fill="both", expand=True)
 
         # 左：設定
         left = ttk.LabelFrame(top, text=" 壓縮設定 ", padding=10)
@@ -177,10 +180,22 @@ class App:
         self.info_compat = ttk.Label(info, text="", wraplength=300)
         self.info_compat.pack(anchor="w", pady=(4, 0))
 
-        # 最右：預覽
-        pv = ttk.LabelFrame(top, text=" 預覽 ", padding=8, width=290)
-        pv.pack(side="right", fill="y", padx=(10, 0))
+        # 最右：預覽（左邊一條窄欄放三角箭頭，可收起／展開）
+        pv_outer = ttk.Frame(top)
+        pv_outer.pack(side="right", fill="y", padx=(8, 0))
+        toggle_bar = ttk.Frame(pv_outer, width=26)
+        toggle_bar.pack(side="left", fill="y")
+        self.preview_toggle = ttk.Button(toggle_bar, text="▶", width=2, command=self._toggle_preview)
+        self.preview_toggle.pack(side="top", pady=(8, 0))
+        self.preview_vlabel = ttk.Label(toggle_bar, text="預\n覽", foreground=GRAY, justify="center")
+        pv = ttk.LabelFrame(pv_outer, text=" 預覽 ", padding=8, width=290)
+        pv.pack(side="left", fill="y")
         pv.pack_propagate(False)
+        self.preview_frame = pv
+        self.preview_open = True
+        self._preview_auto = False          # True＝因為視窗太窄自動收起
+        self._preview_user_closed = False   # True＝使用者自己按箭頭收起
+        self.root.bind("<Configure>", self._on_window_resize, add="+")
         self.preview_img = tk.Label(pv, bg="#e9ecf1", bd=0)
         self.preview_img.pack(fill="x")
         self.preview_name = ttk.Label(pv, text="", font=FONT_B, wraplength=260, justify="center")
@@ -200,6 +215,7 @@ class App:
         self.drop = tk.Label(right, text=drop_text, relief="groove", bd=2, height=3,
                              bg="#f3f6fb", fg="#334", font=(FONT[0], 12))
         self.drop.pack(fill="x")
+        self.drop.bind("<Configure>", lambda e: self.drop.config(wraplength=max(e.width - 20, 100)))
         if DND_OK:
             self.drop.drop_target_register(DND_FILES)
             self.drop.dnd_bind("<<Drop>>", self._on_drop)
@@ -215,7 +231,6 @@ class App:
         ttk.Button(btns, text="選擇圖片", command=self._pick_files).pack(side="left")
         ttk.Button(btns, text="選擇資料夾", command=self._pick_folder).pack(side="left", padx=6)
         ttk.Button(btns, text="刪除", command=self._remove_selected).pack(side="left")
-        ttk.Label(btns, text="可拖曳框選、Ctrl 多選", foreground=GRAY).pack(side="left", padx=8)
 
         cols = ("name", "before", "after", "saved", "status")
         self.tree = ttk.Treeview(right, columns=cols, show="headings", selectmode="extended")
@@ -241,8 +256,7 @@ class App:
         self.tree.bind("<Delete>", lambda _e: self._remove_selected())
 
         # 底部：進度與動作
-        bottom = ttk.Frame(self.batch_frame, padding=(10, 0, 10, 10))
-        bottom.pack(fill="x")
+        bottom = self._bottom
         self.progress = ttk.Progressbar(bottom, mode="determinate")
         self.progress.pack(fill="x")
         row = ttk.Frame(bottom)
@@ -478,6 +492,41 @@ class App:
         img = thumb if thumb is not None else Image.new("RGB", (270, 270), (233, 236, 241))
         self._preview_photo = ImageTk.PhotoImage(img)
         self.preview_img.config(image=self._preview_photo)
+
+    PREVIEW_MIN_WIDTH = 1150
+
+    def _on_window_resize(self, e) -> None:
+        """視窗太窄時自動收起預覽，讓清單有空間；拉寬後再自動展開（使用者自己收起的不動）。"""
+        if e.widget is not self.root:
+            return
+        w = self.root.winfo_width()
+        if w < self.PREVIEW_MIN_WIDTH and self.preview_open:
+            self._preview_auto = True
+            self._set_preview_open(False)
+        elif w >= self.PREVIEW_MIN_WIDTH + 60 and not self.preview_open and self._preview_auto \
+                and not self._preview_user_closed:
+            self._preview_auto = False
+            self._set_preview_open(True)
+
+    def _toggle_preview(self) -> None:
+        """三角箭頭：▶ 收起預覽（清單變寬），◀ 展開預覽。"""
+        self._preview_user_closed = self.preview_open
+        self._preview_auto = False
+        self._set_preview_open(not self.preview_open)
+
+    def _set_preview_open(self, open_: bool) -> None:
+        if open_ == self.preview_open:
+            return
+        self.preview_open = open_
+        if self.preview_open:
+            self.preview_vlabel.pack_forget()
+            self.preview_frame.pack(side="left", fill="y")
+            self.preview_toggle.config(text="▶")
+            self._on_tree_select()
+        else:
+            self.preview_frame.pack_forget()
+            self.preview_vlabel.pack(side="top", pady=(8, 0))
+            self.preview_toggle.config(text="◀")
 
     def _update_bg_visibility(self) -> None:
         """「透明轉 JPG 背景色」只有輸出 JPG 時才需要。"""

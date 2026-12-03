@@ -71,6 +71,10 @@ FORMAT_CHOICES: list[Choice] = [
            "畫質完全不變，支援透明背景",
            "照片會非常大；品質滑桿和目標大小對它無效",
            "截圖、Logo、文字圖", 5),
+    Choice("png8", "PNG（減色・檔案小）",
+           "顏色減到256色以內，通常省60～80%，保留透明背景",
+           "漸層、照片可能出現色階；品質滑桿＝顏色數量",
+           "Logo、截圖、圖示、插畫", 5),
     Choice("webp", "WebP",
            "比JPG小約2～3成，支援透明背景",
            "舊版Office、部分印刷廠和舊軟體可能不收",
@@ -139,6 +143,19 @@ class Options:
     strip_exif: bool = True
     keep_icc: bool = True                  # v1 固定保留，避免顏色跑掉
     background: tuple[int, int, int] = (255, 255, 255)  # 透明轉 JPG 時的背景色
+    # 輸出與檔案管理（不影響壓縮結果，只影響存到哪裡、叫什麼名字）
+    output_dir: Optional[str] = None       # None＝原資料夾底下的 compressed\
+    keep_structure: bool = True            # 指定資料夾時，保留拖進來的資料夾結構
+    name_mode: str = "orig"                # orig 原檔名／suffix 加後綴／seq 流水號／date 日期＋原檔名
+    name_text: str = "_compressed"         # 後綴文字，或流水號的前綴
+    seq_start: int = 1
+    keep_dates: bool = False               # 保留原檔的修改日期
+
+    OUTPUT_FIELDS = ("output_dir", "keep_structure", "name_mode", "name_text", "seq_start", "keep_dates")
+
+    def encode_key(self) -> tuple:
+        """只看「會影響壓縮結果」的設定（測試大小的結果能不能沿用就看這個）。"""
+        return tuple(sorted((k, v) for k, v in self.__dict__.items() if k not in self.OUTPUT_FIELDS))
 
     def resizes(self) -> bool:
         return bool(self.max_long_edge or self.scale_percent or self.print_cm)
@@ -219,7 +236,7 @@ def load_image(path: Path, allow_large: bool = False) -> Image.Image:
 # ---------------------------------------------------------------------------
 
 _PIL_TO_KEY = {"JPEG": "jpg", "MPO": "jpg", "PNG": "png", "WEBP": "webp", "AVIF": "avif"}
-_EXT = {"jpg": ".jpg", "png": ".png", "webp": ".webp", "avif": ".avif"}
+_EXT = {"jpg": ".jpg", "png": ".png", "png8": ".png", "webp": ".webp", "avif": ".avif"}
 
 
 def _has_alpha(img: Image.Image) -> bool:
@@ -295,10 +312,10 @@ def prepare_mode(img: Image.Image, out: str, opts: Options, icc: Optional[bytes]
         img, icc = _cmyk_to_rgb(img, icc, notes)
 
     if img.mode in ("P", "PA"):
-        if out == "png":
+        if out in ("png", "png8"):
             return img, icc                      # PNG 保留調色盤，檔案比較小
         img = img.convert("RGBA" if _has_alpha(img) else "RGB")
-    if img.mode == "LA" and out in ("webp", "avif"):
+    if img.mode == "LA" and out in ("webp", "avif", "png8"):
         img = img.convert("RGBA")
     if img.mode not in ("RGB", "RGBA", "L", "LA", "CMYK"):
         img = img.convert("RGBA" if _has_alpha(img) else "RGB")
@@ -359,7 +376,12 @@ def resize_long_edge(img: Image.Image, max_edge: Optional[int]) -> Image.Image:
 # 5. 編碼
 # ---------------------------------------------------------------------------
 
-LOSSY = {"jpg", "webp", "avif"}
+LOSSY = {"jpg", "webp", "avif", "png8"}   # 有「品質」可以調的格式（png8 的品質＝顏色數量）
+
+
+def png8_colors(quality: int) -> int:
+    """PNG 減色：品質 1～100 對應 8～256 色。"""
+    return max(8, min(256, round(8 + (quality / 100) * 248)))
 
 
 def encode(img: Image.Image, out: str, quality: int, icc: Optional[bytes],
@@ -380,6 +402,16 @@ def encode(img: Image.Image, out: str, quality: int, icc: Optional[bytes],
             kw["dpi"] = dpi
         fmt = "JPEG"
     elif out == "png":
+        kw.update(optimize=True)
+        if dpi:
+            kw["dpi"] = dpi
+        fmt = "PNG"
+    elif out == "png8":
+        # 減色（量化）：把相近的顏色合併，24 位元變成 8 位元調色盤，透明也會保留
+        if clean.mode not in ("RGB", "RGBA"):
+            clean = clean.convert("RGBA" if "A" in clean.mode or "transparency" in img.info else "RGB")
+        method = Image.Quantize.FASTOCTREE if clean.mode == "RGBA" else Image.Quantize.MEDIANCUT
+        clean = clean.quantize(png8_colors(quality), method=method, dither=Image.Dither.FLOYDSTEINBERG)
         kw.update(optimize=True)
         if dpi:
             kw["dpi"] = dpi
@@ -435,6 +467,44 @@ def encode_to_target(img: Image.Image, out: str, target_bytes: int, max_q: int,
 
 def output_dir_for(src: Path) -> Path:
     return src.parent / OUTPUT_DIR_NAME
+
+
+_BAD_NAME_CHARS = '<>:"/\\|?*'
+
+
+def safe_name(text: str) -> str:
+    """去掉 Windows 檔名不能用的字元。"""
+    return "".join("_" if c in _BAD_NAME_CHARS or ord(c) < 32 else c for c in text).strip(" .")
+
+
+def output_target(src: Path, opts: Options, root: Optional[Path] = None, index: int = 0) -> tuple[Path, str]:
+    """決定輸出的資料夾和檔名（不含副檔名）。
+    root：使用者拖進來的資料夾（單獨拖的檔案是 None）；index：批次中的第幾張（流水號用，從 0 開始）。"""
+    if opts.output_dir:
+        folder = Path(opts.output_dir)
+        if opts.keep_structure and root is not None:
+            try:
+                folder = folder / root.name / src.parent.relative_to(root)
+            except ValueError:
+                pass
+    else:
+        folder = output_dir_for(src)
+
+    text = safe_name(opts.name_text or "")
+    if opts.name_mode == "suffix":
+        stem = f"{src.stem}{text}"
+    elif opts.name_mode == "seq":
+        stem = f"{text}{opts.seq_start + index:03d}"
+    elif opts.name_mode == "date":
+        try:
+            import datetime as _dt
+            stamp = _dt.datetime.fromtimestamp(src.stat().st_mtime).strftime("%Y%m%d")
+        except OSError:
+            stamp = "00000000"
+        stem = f"{stamp}_{src.stem}"
+    else:
+        stem = src.stem
+    return folder, (stem or src.stem)
 
 
 def write_unique(folder: Path, stem: str, ext: str, data: bytes) -> Path:
@@ -571,7 +641,8 @@ def estimate_file(src: Path | str, opts: Options, allow_large: bool = False,
 
 
 def compress_file(src: Path | str, opts: Options, allow_large: bool = False,
-                  cancel: Optional[threading.Event] = None, cached: Optional[Encoded] = None) -> Result:
+                  cancel: Optional[threading.Event] = None, cached: Optional[Encoded] = None,
+                  root: Optional[Path] = None, index: int = 0) -> Result:
     """壓一張圖並寫到 compressed\\。除了「取消」以外不會丟出例外，錯誤都寫在 Result 裡。
     cached：先前「測試大小」算好的結果（同一份設定），有的話直接寫檔。"""
     src = Path(src)
@@ -587,11 +658,16 @@ def compress_file(src: Path | str, opts: Options, allow_large: bool = False,
         res.before = src.stat().st_size
         keep, res.notes = _final_notes(src, enc, opts, res.before)
         res.out_fmt, res.quality_used = enc.out_fmt, enc.quality
-        folder = output_dir_for(src)
+        folder, stem = output_target(src, opts, root, index)
         if keep:
-            dst = write_unique(folder, src.stem, src.suffix, src.read_bytes())
+            dst = write_unique(folder, stem, src.suffix, src.read_bytes())
         else:
-            dst = write_unique(folder, src.stem, _EXT[enc.out_fmt], enc.data)
+            dst = write_unique(folder, stem, _EXT[enc.out_fmt], enc.data)
+        if os.path.normcase(str(dst.resolve())) == os.path.normcase(str(src.resolve())):
+            raise CompressError("輸出路徑和原檔相同，已停止")   # 理論上不會發生（獨佔建立），多一層保險
+        if opts.keep_dates:
+            st = src.stat()
+            os.utime(dst, (st.st_atime, st.st_mtime))
         res.dst = dst
         res.after = dst.stat().st_size
         res.ok = True
@@ -604,6 +680,24 @@ def compress_file(src: Path | str, opts: Options, allow_large: bool = False,
 # ---------------------------------------------------------------------------
 # 收集檔案（拖進資料夾時）
 # ---------------------------------------------------------------------------
+
+def collect_files_with_roots(paths: list[str | Path]) -> list[tuple[Path, Optional[Path]]]:
+    """跟 collect_files 一樣，但同時回傳每張圖來自哪個「拖進來的資料夾」（保留資料夾結構用）。"""
+    out: list[tuple[Path, Optional[Path]]] = []
+    for raw in paths:
+        p = Path(raw)
+        root = p if p.is_dir() else None
+        for f in collect_files([p]):
+            out.append((f, root))
+    seen: set[str] = set()
+    uniq = []
+    for f, r in out:
+        k = os.path.normcase(str(f.resolve()))
+        if k not in seen:
+            seen.add(k)
+            uniq.append((f, r))
+    return uniq
+
 
 def collect_files(paths: list[str | Path]) -> list[Path]:
     """展開資料夾（含子資料夾），跳過 compressed\\，避免重複壓到上次的結果。"""
@@ -722,6 +816,35 @@ def image_summary(path: Path | str) -> ImageSummary:
     except Exception:
         info.error = "無法讀取（可能已損壞或不是圖片）"
     return info
+
+
+REPORT_COLUMNS = ["檔名", "原始位置", "狀態", "原始大小(KB)", "壓縮後(KB)", "節省(%)",
+                  "輸出格式", "品質", "輸出檔案", "說明"]
+
+
+def write_csv_report(path: Path | str, rows: list[dict]) -> Path:
+    """匯出壓縮報表（CSV）。用 UTF-8 BOM 編碼，Excel 直接打開中文也不會亂碼。最後一列是合計。"""
+    import csv
+    path = Path(path)
+    total_before = sum(r.get("before", 0) for r in rows if r.get("after"))
+    total_after = sum(r.get("after", 0) for r in rows if r.get("after"))
+    with open(path, "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f)
+        w.writerow(REPORT_COLUMNS)
+        for r in rows:
+            before, after = r.get("before", 0), r.get("after", 0)
+            w.writerow([
+                r.get("name", ""), r.get("folder", ""), r.get("status", ""),
+                f"{before / 1024:.1f}" if before else "",
+                f"{after / 1024:.1f}" if after else "",
+                f"{(1 - after / before) * 100:.1f}" if before and after else "",
+                r.get("fmt", ""), r.get("quality", ""), r.get("dst", ""), r.get("notes", ""),
+            ])
+        if total_before:
+            w.writerow(["合計", "", f"{len([r for r in rows if r.get('after')])} 張",
+                        f"{total_before / 1024:.1f}", f"{total_after / 1024:.1f}",
+                        f"{(1 - total_after / total_before) * 100:.1f}", "", "", "", ""])
+    return path
 
 
 def human_size(n: int) -> str:

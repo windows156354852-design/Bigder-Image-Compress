@@ -4,6 +4,7 @@
 """
 
 import io
+import os
 import random
 import sys
 import threading
@@ -277,9 +278,9 @@ def test_compare(folder):
     src = save(noisy_rgb(), folder / "cmp.jpg", quality=95)
     before, rows = C.compare_formats(src, C.Options(quality=75))
     assert before > 0
-    assert [r.fmt for r in rows] == ["jpg", "png", "webp", "avif"]
+    assert [r.fmt for r in rows] == ["jpg", "png", "png8", "webp", "avif"]
     assert all(r.ok for r in rows)
-    p = C.save_compare_row(src, rows[2])
+    p = C.save_compare_row(src, rows[3])
     assert p.suffix == ".webp" and p.exists()
 
 
@@ -367,3 +368,87 @@ def test_target_size_preview():
     assert C.target_size(4032, 3024, C.Options(max_long_edge=1920))[0] == (1920, 1440)
     assert C.target_size(1000, 500, C.Options(max_long_edge=1920))[0] is None
     assert C.target_size(1000, 500, C.Options(scale_percent=25))[0] == (250, 125)
+
+
+# ---------- PNG 減色 ----------
+
+def test_png8_smaller_and_keeps_alpha(folder):
+    img = noisy_rgb(600, 400).convert("RGBA")
+    img.putalpha(Image.linear_gradient("L").resize((600, 400)))
+    src = save(img, folder / "logo.png")
+    full = C.compress_file(src, C.Options(fmt="png"))
+    small = C.compress_file(src, C.Options(fmt="png8", quality=80))
+    assert small.ok and small.dst.suffix == ".png"
+    assert small.after < full.after * 0.7
+    with Image.open(small.dst) as im:
+        assert im.mode == "P" and "transparency" in im.info
+
+
+def test_png8_target_size(folder):
+    src = save(noisy_rgb(800, 600), folder / "t.png")
+    r = C.compress_file(src, C.Options(fmt="png8", quality=100, target_kb=300))
+    assert r.ok and (r.after <= 300 * 1024 or any("最低" in n for n in r.notes))
+
+
+# ---------- 輸出與檔案管理 ----------
+
+def test_output_dir_keep_structure_suffix_and_dates(folder, tmp_path_factory):
+    srcdir = folder / "相簿"
+    (srcdir / "旅行").mkdir(parents=True)
+    a = save(noisy_rgb(100, 80), srcdir / "a.jpg", quality=95)
+    b = save(noisy_rgb(100, 80, seed=3), srcdir / "旅行" / "b.jpg", quality=95)
+    old = 1_600_000_000
+    os.utime(b, (old, old))
+    out = tmp_path_factory.mktemp("輸出")
+    items = C.collect_files_with_roots([srcdir])
+    assert {p.name for p, _ in items} == {"a.jpg", "b.jpg"}
+    opts = C.Options(fmt="jpg", quality=60, output_dir=str(out), keep_structure=True,
+                     name_mode="suffix", name_text="_小", keep_dates=True)
+    res = [C.compress_file(p, opts, root=r) for p, r in items]
+    names = sorted(str(r.dst.relative_to(out)).replace("\\\\", "/") for r in res)
+    assert names == ["相簿/a_小.jpg", "相簿/旅行/b_小.jpg"]
+    rb = next(r for r in res if r.src.name == "b.jpg")
+    assert int(rb.dst.stat().st_mtime) == old
+
+
+def test_name_seq_and_date(folder):
+    src = save(noisy_rgb(50, 50), folder / "x.jpg", quality=95)
+    r = C.compress_file(src, C.Options(fmt="jpg", name_mode="seq", name_text="旅遊_", seq_start=5), index=2)
+    assert r.dst.name == "旅遊_007.jpg"
+    r = C.compress_file(src, C.Options(fmt="jpg", name_mode="date"))
+    assert len(r.dst.stem) == 8 + 1 + 1 and r.dst.stem.endswith("_x")
+
+
+def test_bad_chars_in_name_text(folder):
+    src = save(noisy_rgb(50, 50), folder / "y.jpg", quality=95)
+    r = C.compress_file(src, C.Options(fmt="jpg", name_mode="suffix", name_text='_a:b*?'))
+    assert r.ok and r.dst.name == "y_a_b__.jpg"
+
+
+def test_output_to_same_folder_never_overwrites(folder):
+    src = save(noisy_rgb(80, 60), folder / "same.jpg", quality=95)
+    before = src.read_bytes()
+    r = C.compress_file(src, C.Options(fmt="jpg", quality=40, output_dir=str(folder)))
+    assert r.ok and r.dst != src and src.read_bytes() == before
+
+
+def test_encode_key_ignores_output_fields():
+    a = C.Options(fmt="jpg", quality=70)
+    b = C.Options(fmt="jpg", quality=70, output_dir="X", name_mode="seq", keep_dates=True)
+    assert a.encode_key() == b.encode_key()
+    assert a.encode_key() != C.Options(fmt="jpg", quality=71).encode_key()
+
+
+# ---------- 報表 ----------
+
+def test_csv_report_opens_in_excel_encoding(folder):
+    rows = [{"name": "a.jpg", "folder": "D:\\相簿", "status": "已壓縮", "before": 2048, "after": 1024,
+             "fmt": "JPG", "quality": 80, "dst": "D:\\相簿\\compressed\\a.jpg", "notes": ""},
+            {"name": "壞.jpg", "folder": "D:\\相簿", "status": "失敗", "before": 10, "notes": "無法辨識"}]
+    out = C.write_csv_report(folder / "報表.csv", rows)
+    raw = out.read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf")           # UTF-8 BOM：Excel 開中文不會亂碼
+    import csv
+    lines = list(csv.reader(raw.decode("utf-8-sig").splitlines()))
+    assert lines[0][0] == "檔名" and lines[1][5] == "50.0"
+    assert lines[-1][0] == "合計" and lines[-1][2] == "1 張"

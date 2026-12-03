@@ -9,6 +9,7 @@ Bigder 圖片壓縮 — 介面
 
 from __future__ import annotations
 
+import io
 import os
 import queue
 import sys
@@ -70,6 +71,12 @@ def make_thumbnail(path: str, box: int) -> "Image.Image | None":
         return None
 
 
+def clipboard_folder() -> Path:
+    """Ctrl+V 貼上的截圖存放位置：「圖片」資料夾裡的 Bigder 剪貼簿。"""
+    pics = Path.home() / "Pictures"
+    return (pics if pics.exists() else Path.home()) / "Bigder 剪貼簿"
+
+
 def stars(n: int) -> str:
     return "●" * n + "○" * (5 - n) if n else "—"
 
@@ -89,6 +96,8 @@ class App:
         self.cancel = threading.Event()
         self.worker: threading.Thread | None = None
         self.items: dict[str, str] = {}      # 檔案路徑 → 清單列 id
+        self.roots: dict[str, Path | None] = {}   # 檔案路徑 → 拖進來的資料夾（保留結構用）
+        self.results: dict[str, tuple[str, C.Result]] = {}   # 報表用：路徑 → ("預估"/"已壓縮", 結果)
         self.last_out: Path | None = None
         self.background = (255, 255, 255)
         self._stats: list[C.Result] = []
@@ -211,14 +220,8 @@ class App:
         right = ttk.Frame(top, padding=(10, 0, 0, 0))
         right.pack(side="left", fill="both", expand=True)
 
-        drop_text = "把圖片或資料夾拖到這裡（雙擊清單中的檔案，可到「單張細部比較」頁簽查看）" if DND_OK else "（拖放功能未安裝，請用下方按鈕選擇）"
-        self.drop = tk.Label(right, text=drop_text, relief="groove", bd=2, height=3,
-                             bg="#f3f6fb", fg="#334", font=(FONT[0], 12))
-        self.drop.pack(fill="x")
-        self.drop.bind("<Configure>", lambda e: self.drop.config(wraplength=max(e.width - 20, 100)))
-        if DND_OK:
-            self.drop.drop_target_register(DND_FILES)
-            self.drop.dnd_bind("<<Drop>>", self._on_drop)
+        self._build_output_panel(right)
+        if DND_OK:   # 拖放：整個視窗都可以拖進來
             self.root.drop_target_register(DND_FILES)
             self.root.dnd_bind("<<Drop>>", self._on_drop)
             for cv in self.single.canvases.values():
@@ -254,6 +257,15 @@ class App:
         self.tree.bind("<B1-Motion>", self._drag_move, add="+")
         self.tree.bind("<ButtonRelease-1>", lambda _e: setattr(self, "_drag_sel", None), add="+")
         self.tree.bind("<Delete>", lambda _e: self._remove_selected())
+        if DND_OK:
+            self.tree.drop_target_register(DND_FILES)
+            self.tree.dnd_bind("<<Drop>>", self._on_drop)
+        # 清單空白時的提示
+        self.empty_hint = ttk.Label(self.tree, foreground=GRAY, justify="center", background="white",
+                                    text="把圖片或資料夾拖進視窗\n或按「選擇圖片」「選擇資料夾」\n也可以按 Ctrl+V 貼上截圖")
+        self._update_empty_hint()
+        self.root.bind("<Control-v>", self._on_paste)
+        self.root.bind("<Control-V>", self._on_paste)
 
         # 底部：進度與動作
         bottom = self._bottom
@@ -265,6 +277,8 @@ class App:
         self.status.pack(side="left")
         self.open_btn = ttk.Button(row, text="開啟輸出資料夾", command=self._open_out, state="disabled")
         self.open_btn.pack(side="right")
+        self.report_btn = ttk.Button(row, text="匯出報表", command=self._export_report)
+        self.report_btn.pack(side="right", padx=(0, 6))
         self.compare_btn = ttk.Button(row, text="一鍵比較", command=self._compare)
         self.compare_btn.pack(side="right", padx=6)
         self.cancel_btn = ttk.Button(row, text="取消", command=self._cancel, state="disabled")
@@ -294,6 +308,7 @@ class App:
             self._show_size_inputs()
         if cb is self.fmt_combo:
             self._update_bg_visibility()
+            self._on_output_change()
         self._invalidate_estimates()
         ch = self._choice(cb)
         if cb is self.fmt_combo and ch.key in ("avif",):
@@ -375,15 +390,17 @@ class App:
     def _add(self, paths) -> None:
         if self._busy():
             return
-        files = C.collect_files(list(paths))
+        files = C.collect_files_with_roots(list(paths))
         added = 0
-        for p in files:
+        for p, root in files:
             key = str(p)
             if key in self.items:
                 continue
             size = C.human_size(p.stat().st_size) if p.exists() else ""
             self.items[key] = self.tree.insert("", "end", values=(p.name, size, "", "", "等待中"))
+            self.roots[key] = root
             added += 1
+        self._update_empty_hint()
         if added and not self.tree.selection():      # 還沒選任何一張時，自動選第一張
             first = self.tree.get_children()[0]
             self.tree.selection_set(first)
@@ -395,6 +412,7 @@ class App:
         self._show_current(path)
         self._update_size_preview()
         self._show_preview(path, len(self.tree.selection()))
+        self._on_output_change()
 
     # ------------------------------------------------------------------ 框選
     def _drag_start(self, e) -> None:
@@ -440,6 +458,8 @@ class App:
             p = by_iid.get(iid)
             if p:
                 self.items.pop(p, None)
+                self.roots.pop(p, None)
+                self.results.pop(p, None)
                 old = self.estimates.pop(p, None)
                 if old and old[1] is not None:
                     self.est_bytes -= len(old[1].data)
@@ -450,6 +470,7 @@ class App:
         else:
             self._show_current(None)
             self._show_preview(None, 0)
+        self._update_empty_hint()
         self.status.config(text=f"已從清單刪除 {len(sel)} 張（原始檔案不受影響），剩 {len(self.items)} 張",
                            foreground=GRAY)
 
@@ -554,11 +575,14 @@ class App:
             return
         self.tree.delete(*self.tree.get_children())
         self.items.clear()
+        self.roots.clear()
+        self.results.clear()
         self.estimates.clear()
         self.est_bytes = 0
         self._show_current(None)
         self._show_preview(None, 0)
         self.progress["value"] = 0
+        self._update_empty_hint()
         self.status.config(text="清單已清除", foreground=GRAY)
 
     # ------------------------------------------------------------------ 壓縮
@@ -568,7 +592,206 @@ class App:
         strip = dict((c.key, v) for c, v in C.EXIF_CHOICES)[self._choice(self.exif_combo).key]
         return C.Options(fmt=self._choice(self.fmt_combo).key, quality=int(self.quality.get()),
                          target_kb=target, strip_exif=strip, background=self.background,
-                         **self._size_fields())
+                         **self._size_fields(), **self._output_fields())
+
+    # ------------------------------------------------------------------ 輸出與檔案管理
+    NAME_MODES = [("orig", "原檔名"), ("suffix", "原檔名＋後綴"), ("seq", "流水號"), ("date", "修改日期＋原檔名")]
+
+    def _build_output_panel(self, parent) -> None:
+        box = ttk.LabelFrame(parent, text=" 輸出與檔案管理 ", padding=(10, 6))
+        box.pack(fill="x")
+        box.columnconfigure(1, weight=1)
+
+        # ① 輸出位置
+        ttk.Label(box, text="輸出位置").grid(row=0, column=0, sticky="w", padx=(0, 8))
+        self.out_mode = tk.StringVar(value="default")
+        self.out_dir = tk.StringVar(value="")
+        r0 = ttk.Frame(box)
+        r0.grid(row=0, column=1, sticky="ew")
+        ttk.Radiobutton(r0, text="原資料夾裡的 compressed", value="default", variable=self.out_mode,
+                        command=self._on_output_change).pack(side="left")
+        ttk.Radiobutton(r0, text="指定資料夾：", value="custom", variable=self.out_mode,
+                        command=self._on_output_change).pack(side="left", padx=(10, 0))
+        ttk.Button(r0, text="選擇…", width=6, command=self._pick_out_dir).pack(side="left")
+        self.out_dir_label = ttk.Label(r0, text="（尚未選擇）", foreground=GRAY)
+        self.out_dir_label.pack(side="left", padx=6)
+
+        # ② 保留子資料夾結構　④ 保留修改日期
+        self.keep_structure = tk.BooleanVar(value=True)
+        self.keep_dates = tk.BooleanVar(value=False)
+        r1 = ttk.Frame(box)
+        r1.grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        self.keep_structure_cb = ttk.Checkbutton(r1, text="保留子資料夾結構（指定資料夾時）",
+                                                 variable=self.keep_structure, command=self._on_output_change)
+        self.keep_structure_cb.pack(side="left")
+        ttk.Checkbutton(r1, text="保留原檔的修改日期（相簿排序不會亂）", variable=self.keep_dates,
+                        command=self._on_output_change).pack(side="left", padx=(16, 0))
+
+        # ③ 檔名規則
+        ttk.Label(box, text="檔名規則").grid(row=2, column=0, sticky="w", padx=(0, 8), pady=(4, 0))
+        r2 = ttk.Frame(box)
+        r2.grid(row=2, column=1, sticky="ew", pady=(4, 0))
+        self.name_mode = ttk.Combobox(r2, state="readonly", width=16, values=[t for _, t in self.NAME_MODES])
+        self.name_mode.current(0)
+        self.name_mode.pack(side="left")
+        self.name_mode.bind("<<ComboboxSelected>>", lambda _e: self._on_output_change())
+        self.name_text_label = ttk.Label(r2, text="")
+        self.name_text_label.pack(side="left", padx=(8, 2))
+        self.name_text = tk.StringVar(value="_compressed")
+        self.name_text_entry = ttk.Entry(r2, textvariable=self.name_text, width=12)
+        self.name_text_entry.pack(side="left")
+        self.seq_label = ttk.Label(r2, text="從")
+        self.seq_start = tk.StringVar(value="1")
+        self.seq_entry = ttk.Entry(r2, textvariable=self.seq_start, width=5)
+        self._name_anchor = ttk.Frame(r2)          # 排版用：輸入欄都插在它前面
+        self._name_anchor.pack(side="left")
+        self.name_example = ttk.Label(box, text="", foreground=BLUE, justify="left")
+        self.name_example.grid(row=3, column=1, sticky="w")
+        box.bind("<Configure>", lambda e: self.name_example.config(wraplength=max(e.width - 110, 150)))
+        for v in (self.name_text, self.seq_start):
+            v.trace_add("write", lambda *_: self._on_output_change())
+        self._on_output_change()
+
+    def _pick_out_dir(self) -> None:
+        d = filedialog.askdirectory(title="選擇輸出資料夾")
+        if d:
+            self.out_dir.set(d)
+            self.out_mode.set("custom")
+            self._on_output_change()
+
+    def _on_output_change(self) -> None:
+        custom = self.out_mode.get() == "custom"
+        d = self.out_dir.get()
+        short = d
+        if d:
+            parts = Path(d).parts
+            short = d if len(d) <= 22 else "…\\" + "\\".join(parts[-2:]) if len(parts) > 2 else d
+            if len(short) > 26:
+                short = "…" + short[-25:]
+        self.out_dir_label.config(text=short if d else "（尚未選擇）", foreground="" if d else GRAY)
+        self.keep_structure_cb.state(["!disabled"] if custom else ["disabled"])
+        mode = self.NAME_MODES[self.name_mode.current()][0]
+        # 依檔名規則顯示需要的輸入欄
+        for w in (self.name_text_label, self.name_text_entry, self.seq_label, self.seq_entry):
+            w.pack_forget()
+        if mode in ("suffix", "seq"):
+            self.name_text_label.config(text="後綴" if mode == "suffix" else "前綴")
+            self.name_text_label.pack(side="left", padx=(8, 2), before=self._name_anchor)
+            self.name_text_entry.pack(side="left", before=self._name_anchor)
+            if mode == "seq" and self.name_text.get() == "_compressed":
+                self.name_text.set("圖片_")
+            if mode == "suffix" and self.name_text.get() == "圖片_":
+                self.name_text.set("_compressed")
+        if mode == "seq":
+            self.seq_label.pack(side="left", padx=(8, 2), before=self._name_anchor)
+            self.seq_entry.pack(side="left", before=self._name_anchor)
+        try:
+            fields = self._output_fields()
+            src = Path(self._current_path() or "IMG_1234.jpg")
+            opts = C.Options(**fields)
+            if not src.exists():
+                opts.name_mode = "seq" if mode == "seq" else ("suffix" if mode == "suffix" else "orig")
+            _, stem = C.output_target(src, opts, None, 0)
+            if mode == "date" and not src.exists():
+                stem = f"20261203_{src.stem}"
+            fmt = self._choice(self.fmt_combo).key if hasattr(self, "fmt_combo") else "jpg"
+            ext = C._EXT.get(fmt, src.suffix.lower() or ".jpg")
+            self.name_example.config(text=f"例：{stem}{ext}", foreground=BLUE)
+        except ValueError as e:
+            self.name_example.config(text=f"⚠ {e}", foreground=RED)
+
+    def _output_fields(self) -> dict:
+        mode = self.NAME_MODES[self.name_mode.current()][0]
+        try:
+            start = int(self.seq_start.get().strip() or "1")
+        except ValueError:
+            raise ValueError("流水號起始請輸入整數")
+        if start < 0:
+            raise ValueError("流水號起始不能是負數")
+        custom = self.out_mode.get() == "custom"
+        if custom and not self.out_dir.get():
+            raise ValueError("請先按「選擇…」指定輸出資料夾")
+        return {"output_dir": self.out_dir.get() if custom else None,
+                "keep_structure": bool(self.keep_structure.get()),
+                "name_mode": mode, "name_text": self.name_text.get(), "seq_start": start,
+                "keep_dates": bool(self.keep_dates.get())}
+
+    def _update_empty_hint(self) -> None:
+        if not hasattr(self, "empty_hint"):
+            return
+        if self.items:
+            self.empty_hint.place_forget()
+        else:
+            self.empty_hint.place(relx=0.5, rely=0.45, anchor="center")
+
+    # ------------------------------------------------------------------ Ctrl+V 貼上
+    def _on_paste(self, _e=None):
+        focus = self.root.focus_get()
+        if isinstance(focus, (ttk.Entry, tk.Entry, ttk.Combobox, tk.Text)):
+            return None          # 正在輸入文字時，Ctrl+V 照常貼文字
+        if self._in_single():
+            return None
+        try:
+            from PIL import ImageGrab
+            data = ImageGrab.grabclipboard()
+        except Exception as e:
+            self.status.config(text=f"讀取剪貼簿失敗：{e}", foreground=ORANGE)
+            return "break"
+        self._paste_data(data)
+        return "break"
+
+    def _paste_data(self, data) -> None:
+        if isinstance(data, list):           # 在檔案總管複製的檔案
+            files = [p for p in data if Path(p).exists()]
+            if files:
+                self._add(files)
+                return
+        if isinstance(data, Image.Image):    # 截圖
+            folder = clipboard_folder()
+            folder.mkdir(parents=True, exist_ok=True)
+            import datetime as _dt
+            name = _dt.datetime.now().strftime("截圖_%Y%m%d_%H%M%S")
+            buf = io.BytesIO()
+            img = data if data.mode in ("RGB", "RGBA") else data.convert("RGBA")
+            img.save(buf, "PNG")
+            path = C.write_unique(folder, name, ".png", buf.getvalue())
+            self._add([str(path)])
+            self.status.config(text=f"已貼上截圖，原圖存在：{path}", foreground=GREEN)
+            return
+        self.status.config(text="剪貼簿裡沒有圖片（先截圖或複製圖片，再按 Ctrl+V）", foreground=ORANGE)
+
+    # ------------------------------------------------------------------ 匯出報表
+    def _export_report(self) -> None:
+        if not self.items:
+            messagebox.showinfo(APP_NAME, "清單是空的，沒有可以匯出的內容")
+            return
+        import datetime as _dt
+        default = _dt.datetime.now().strftime("壓縮報表_%Y%m%d_%H%M.csv")
+        f = filedialog.asksaveasfilename(title="匯出壓縮報表", defaultextension=".csv", initialfile=default,
+                                         filetypes=[("CSV（Excel 可直接開啟）", "*.csv")])
+        if not f:
+            return
+        rows = []
+        for p in self.items:          # 依清單順序
+            path = Path(p)
+            row = {"name": path.name, "folder": str(path.parent)}
+            kind, res = self.results.get(p, ("", None))
+            if res is None:
+                row.update(status="未處理", before=path.stat().st_size if path.exists() else 0)
+            elif not res.ok:
+                row.update(status="失敗", before=res.before, notes=res.error)
+            else:
+                fmt_label = next((c.label for c in C.FORMAT_CHOICES if c.key == res.out_fmt), res.out_fmt)
+                row.update(status=kind, before=res.before, after=res.after, fmt=fmt_label,
+                           quality=res.quality_used or "", dst=str(res.dst) if res.dst else "",
+                           notes="；".join(res.notes))
+            rows.append(row)
+        try:
+            C.write_csv_report(f, rows)
+        except OSError as e:
+            messagebox.showerror(APP_NAME, f"報表存檔失敗：{e}")
+            return
+        self.status.config(text=f"報表已匯出：{f}", foreground=GREEN)
 
     # ------------------------------------------------------------------ 尺寸
     def _build_size_inputs(self, parent) -> None:
@@ -711,6 +934,7 @@ class App:
         self.start_btn.config(state=state)
         self.test_btn.config(state=state)
         self.compare_btn.config(state=state)
+        self.report_btn.config(state=state)
         self.cancel_btn.config(state="normal" if running else "disabled")
 
     @staticmethod
@@ -720,7 +944,7 @@ class App:
             mtime = Path(p).stat().st_mtime
         except OSError:
             mtime = 0
-        return (mtime, tuple(sorted(opts.__dict__.items())))
+        return (mtime, opts.encode_key())
 
     def _invalidate_estimates(self) -> None:
         if not self.estimates or self._busy(quiet=True):
@@ -788,7 +1012,7 @@ class App:
                         self.q.put(("est", p, res, enc, self._fingerprint(p, opts)))
                     else:
                         res = C.compress_file(p, opts, allow_large=allow_large, cancel=self.cancel,
-                                              cached=cached.get(p))
+                                              cached=cached.get(p), root=self.roots.get(p), index=i - 1)
                         self.q.put(("row", p, res))
                 except C.Cancelled:
                     break
@@ -845,6 +1069,7 @@ class App:
         else:
             enc = None
         self.estimates[p] = (fp, enc, res)
+        self.results[p] = ("預估", res)
         tag = "est" if self._tag(res) == "ok" else self._tag(res)
         self.tree.item(self.items[p], values=self._row_values(p, res, estimate=True), tags=(tag,))
         self.progress["value"] = self.progress["value"] + 1
@@ -852,6 +1077,7 @@ class App:
 
     def _msg_row(self, p: str, res: C.Result) -> None:
         self.estimates.pop(p, None)
+        self.results[p] = ("已壓縮", res)
         self.tree.item(self.items[p], values=self._row_values(p, res), tags=(self._tag(res),))
         self.progress["value"] = self.progress["value"] + 1
         if res.ok and res.dst:

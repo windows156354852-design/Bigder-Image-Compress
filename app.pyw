@@ -91,9 +91,9 @@ def make_thumbnail(path: str, box: int, bg: tuple = (40, 46, 54)) -> "Image.Imag
 
 
 def clipboard_folder() -> Path:
-    """Ctrl+V 貼上的截圖存放位置：「圖片」資料夾裡的 Bigder 剪貼簿。"""
-    pics = Path.home() / "Pictures"
-    return (pics if pics.exists() else Path.home()) / "Bigder 剪貼簿"
+    """Ctrl+V 貼上的截圖暫存位置：系統暫存區／Bigder 剪貼簿／<這個程式的編號>。
+    關閉程式時整個刪掉；壓縮結果則存到「圖片／Bigder 剪貼簿」（見 compressor.output_target）。"""
+    return C.paste_temp_root() / f"session_{os.getpid()}"
 
 
 class StatusField(ttk.Entry):
@@ -182,8 +182,19 @@ class App:
         self.theme.apply("dark")                 # 再套一次：讓卡片裡的元件換成卡片底色
         self.root.after(150, lambda: TH.set_titlebar(self.root, TH.current() == "dark"))
         # 切到「單張細部比較」時，抓「壓縮」頁目前的設定重新比較
-        self.tabs.bind("<<NotebookTabChanged>>", lambda _e: self._in_single() and self.single.sync())
+        # 離開時釋放那一頁的圖片記憶體，切回來再重新讀取
+        self.tabs.bind("<<NotebookTabChanged>>",
+                       lambda _e: self.single.sync() if self._in_single() else self.single.release())
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        threading.Thread(target=C.cleanup_paste_temp, daemon=True).start()   # 清掉上次異常結束留下的暫存截圖
         self.root.after(100, self._poll)
+
+    def _on_close(self) -> None:
+        """關閉程式：停止背景工作、刪掉這次貼上的暫存截圖。"""
+        if self.cancel is not None:
+            self.cancel.set()
+        C.cleanup_paste_temp(clipboard_folder())
+        self.root.destroy()
 
     # ------------------------------------------------------------------ 介面
     def _build(self) -> None:
@@ -977,7 +988,8 @@ class App:
             img.save(buf, "PNG")
             path = C.write_unique(folder, name, ".png", buf.getvalue())
             self._add([str(path)])
-            self.status.config(text=f"已貼上截圖，原圖存在：{path}", foreground=GREEN)
+            self.status.config(text=f"已貼上截圖（暫存，關閉程式時自動清除）；壓縮結果會存到：{C.paste_output_dir()}",
+                               foreground=GREEN)
             return
         self.status.config(text="剪貼簿裡沒有圖片（先截圖或複製圖片，再按 Ctrl+V）", foreground=ORANGE)
 

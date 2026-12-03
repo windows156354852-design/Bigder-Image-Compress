@@ -486,9 +486,13 @@ def safe_name(text: str) -> str:
 def output_target(src: Path, opts: Options, root: Optional[Path] = None, index: int = 0) -> tuple[Path, str]:
     """決定輸出的資料夾和檔名（不含副檔名）。
     root：使用者拖進來的資料夾（單獨拖的檔案是 None）；index：批次中的第幾張（序號用，從 0 開始）。"""
-    if opts.overwrite:
+    pasted = is_pasted(src)
+    if opts.overwrite and not pasted:
         return src.parent, src.stem                   # 覆蓋原檔：同資料夾、同檔名（實際寫入見 _overwrite_original）
-    if opts.output_mode == "same":
+    target_raw = Path((opts.output_dir or "").strip() or OUTPUT_DIR_NAME)
+    if pasted and (opts.overwrite or opts.output_mode == "same" or not target_raw.is_absolute()):
+        folder = paste_output_dir()                   # 暫存截圖：結果存到「圖片\Bigder 剪貼簿」，不放暫存區
+    elif opts.output_mode == "same":
         folder = src.parent
     else:
         target = Path((opts.output_dir or "").strip() or OUTPUT_DIR_NAME)
@@ -517,6 +521,53 @@ def output_target(src: Path, opts: Options, root: Optional[Path] = None, index: 
         stem = f"{safe_name(opts.name_prefix)}{src.stem}{safe_name(opts.name_suffix)}{extra}"
     # 檔名跟原檔一樣時，write_unique 會自動加 (1)、(2)，絕不覆蓋
     return folder, (stem or src.stem)
+
+
+# ---------------------------------------------------------------------------
+# Ctrl+V 貼上的截圖：原圖只放暫存資料夾，壓縮結果才存到「圖片」資料夾
+# ---------------------------------------------------------------------------
+
+PASTE_TEMP_NAME = "Bigder 剪貼簿"
+
+
+def paste_temp_root() -> Path:
+    """所有暫存截圖的上層資料夾（系統暫存區，例如 %TEMP%\\Bigder 剪貼簿）。"""
+    import tempfile
+    return Path(tempfile.gettempdir()) / PASTE_TEMP_NAME
+
+
+def paste_output_dir() -> Path:
+    """貼上截圖壓縮後的存放位置：「圖片」資料夾裡的 Bigder 剪貼簿。"""
+    pics = Path.home() / "Pictures"
+    return (pics if pics.exists() else Path.home()) / PASTE_TEMP_NAME
+
+
+def is_pasted(src: Path) -> bool:
+    """這張圖是不是貼上的暫存截圖（放在 暫存區\\Bigder 剪貼簿\\<程式編號>\\ 裡）。"""
+    try:
+        return os.path.normcase(str(src.resolve().parent.parent)) == os.path.normcase(str(paste_temp_root().resolve()))
+    except OSError:
+        return False
+
+
+def cleanup_paste_temp(session: Optional[Path] = None, older_than_s: float = 86400) -> None:
+    """清掉暫存截圖。session：這次開啟程式的資料夾（關閉時整個刪）；
+    沒給的話，刪掉超過一天的舊資料夾（上次程式異常結束留下的）。同時開兩個程式也不會互刪。"""
+    import shutil
+    root = paste_temp_root()
+    if session is not None:
+        if os.path.normcase(str(session.resolve().parent)) == os.path.normcase(str(root.resolve())):
+            shutil.rmtree(session, ignore_errors=True)
+        return
+    if not root.is_dir():
+        return
+    now = time.time()
+    for d in root.iterdir():
+        try:
+            if d.is_dir() and not d.is_symlink() and now - d.stat().st_mtime > older_than_s:
+                shutil.rmtree(d, ignore_errors=True)
+        except OSError:
+            pass
 
 
 def send_to_trash(path: Path) -> None:
@@ -703,7 +754,7 @@ def compress_file(src: Path | str, opts: Options, allow_large: bool = False,
         res.before = src.stat().st_size
         keep, res.notes = _final_notes(src, enc, opts, res.before)
         res.out_fmt, res.quality_used = enc.out_fmt, enc.quality
-        if opts.overwrite:
+        if opts.overwrite and not is_pasted(src):    # 暫存截圖不覆蓋（暫存區關程式就會清掉）
             if keep:                                  # 壓完反而變大：保留原檔，不覆蓋
                 res.notes = [n for n in res.notes if "直接複製原檔" not in n] + ["原檔已經很精簡，保留原檔不覆蓋"]
                 res.dst, res.after, res.ok = src, res.before, True

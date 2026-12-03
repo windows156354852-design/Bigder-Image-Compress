@@ -544,3 +544,46 @@ def test_csv_report_blocks_formula_injection(tmp_path):
     assert data[1][0].startswith("'=") and data[1][1] == "'+cmd"
     assert data[1][8] == "'@out.jpg" and data[1][9] == "'-說明"
     assert data[2][0] == "一般照片.jpg"
+
+
+def test_pasted_screenshot_goes_to_pictures_and_temp_is_cleaned(tmp_path, monkeypatch):
+    """貼上的截圖：原圖在暫存區，壓縮結果存到「圖片\\Bigder 剪貼簿」；勾覆蓋原檔也不覆蓋暫存原圖。"""
+    import tempfile
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path / "tmp"))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    (tmp_path / "home" / "Pictures").mkdir(parents=True)
+    session = C.paste_temp_root() / "session_1"
+    session.mkdir(parents=True)
+    shot = session / "截圖.png"
+    Image.new("RGB", (300, 200), (10, 120, 200)).save(shot)
+    assert C.is_pasted(shot)
+    for opts in (C.Options(fmt="jpg"), C.Options(fmt="jpg", output_mode="same"),
+                 C.Options(fmt="jpg", overwrite=True)):
+        res = C.compress_file(shot, opts)
+        assert res.ok, res.notes
+        assert res.dst.parent == C.paste_output_dir()
+        assert shot.exists()                       # 暫存原圖沒被動到
+    # 關閉程式：只刪這次的資料夾
+    other = C.paste_temp_root() / "session_2"
+    other.mkdir()
+    C.cleanup_paste_temp(session)
+    assert not session.exists() and other.exists()
+    assert len(list(C.paste_output_dir().iterdir())) == 3   # 壓縮結果還在
+
+
+def test_cleanup_paste_temp_only_removes_old_sessions(tmp_path, monkeypatch):
+    import tempfile
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+    old, new = C.paste_temp_root() / "session_old", C.paste_temp_root() / "session_new"
+    old.mkdir(parents=True)
+    new.mkdir()
+    t = os.path.getmtime(old) - 2 * 86400
+    os.utime(old, (t, t))
+    C.cleanup_paste_temp()
+    assert not old.exists() and new.exists()
+
+
+def test_normal_file_is_not_treated_as_pasted(tmp_path):
+    f = tmp_path / "a.png"
+    Image.new("RGB", (10, 10)).save(f)
+    assert not C.is_pasted(f)

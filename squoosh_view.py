@@ -154,6 +154,8 @@ class SquooshView(ttk.Frame):
         self._orig_disp: Optional[Image.Image] = None
         self._orig_pyr: list = []
         self._last_key: Optional[tuple] = None        # 上次壓縮用的設定，沒變就不重算
+        self._allow_large = False                     # 這張圖是不是使用者同意開啟的超大圖
+        self._restore: Optional[tuple] = None         # 釋放記憶體前的縮放位置，重新讀圖後還原
         self.sides = {"L": Side(), "R": Side()}
         self.zoom = 1.0
         self.ox = self.oy = 0.0
@@ -227,8 +229,36 @@ class SquooshView(ttk.Frame):
         else:
             panel.show_quality(str(q), True)
 
+    def release(self) -> None:
+        """離開這個頁簽：丟掉原圖、預覽和壓縮結果，省下記憶體（一張 1200 萬像素的照片約 200 MB）。
+        只記住檔案路徑和縮放位置，切回來時重新讀取。"""
+        if self.orig is None:
+            return
+        if self._after_id:
+            self.after_cancel(self._after_id)
+            self._after_id = None
+        for st in self.sides.values():
+            st.cancel.set()
+            st.gen += 1                          # 還在算的結果回來也直接丟掉
+            st.image, st.pyramid, st.data = None, [], None
+        self._restore = (self.zoom, self.ox, self.oy, self.fit_mode)
+        self.orig, self._orig_disp, self._orig_pyr = None, None, []
+        self._photos.clear()
+        self._checker.clear()
+        for cv in self.canvases.values():
+            cv.delete("all")
+        self._last_key = None
+
     def sync(self) -> None:
         """切到這個頁簽、或「壓縮」頁的設定改了：設定有變才重新壓縮。"""
+        if self.orig is None and self.src is not None:     # 先前釋放過：重新讀圖（讀完會自動壓縮）
+            if self.src.exists():
+                self.load(self.src, self._allow_large, restore=True)
+            else:
+                self.src, self._restore = None, None
+                self.file_label.config(text="")
+                self.redraw()
+            return
         opts, err = self._current_options()
         self._refresh_quality_row(opts)
         if opts is None:
@@ -277,8 +307,10 @@ class SquooshView(ttk.Frame):
         if f:
             self.load(f)
 
-    def load(self, path, allow_large: bool = False) -> None:
+    def load(self, path, allow_large: bool = False, restore: bool = False) -> None:
         path = Path(path)
+        if not restore:
+            self._restore = None
         if path.is_dir():
             files = C.collect_files([path])
             if not files:
@@ -290,7 +322,7 @@ class SquooshView(ttk.Frame):
             try:
                 img = C.load_image(path, allow_large)
                 disp = to_display(img)
-                self.q.put(("loaded", path, img, disp, make_pyramid(disp)))
+                self.q.put(("loaded", path, img, disp, make_pyramid(disp), allow_large))
             except C.LargeImage:
                 self.q.put(("large", path))
             except C.CompressError as e:
@@ -300,8 +332,8 @@ class SquooshView(ttk.Frame):
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _loaded(self, path: Path, img, disp, pyr) -> None:
-        self.src, self.orig = path, img
+    def _loaded(self, path: Path, img, disp, pyr, allow_large: bool = False) -> None:
+        self.src, self.orig, self._allow_large = path, img, allow_large
         self.src_size = path.stat().st_size
         self.orig_w, self.orig_h = disp.size
         self._orig_disp, self._orig_pyr = disp, pyr
@@ -315,7 +347,13 @@ class SquooshView(ttk.Frame):
         self.sides["R"].image = None
         self._last_key = None
         self.request_encode(delay=0)
-        self.fit()
+        if self._restore and not self._restore[3]:   # 切回來：回到原本放大的位置
+            self.zoom, self.ox, self.oy, self.fit_mode = self._restore
+            self._restore = None
+            self.redraw()
+        else:
+            self._restore = None
+            self.fit()
 
     # ------------------------------------------------------------------ 背景壓縮（只有右邊）
     def request_encode(self, delay: int) -> None:

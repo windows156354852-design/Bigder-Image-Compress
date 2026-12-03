@@ -88,6 +88,41 @@ def clipboard_folder() -> Path:
     return (pics if pics.exists() else Path.home()) / "Bigder 剪貼簿"
 
 
+class StatusField(ttk.Entry):
+    """底部狀態列：唯讀文字框，可以框選、複製，但不能輸入；文字太長時在框內截斷，不會蓋到按鈕。
+    相容舊寫法：status.config(text=..., foreground=...)、status.cget("text")。"""
+
+    def __init__(self, master, text: str = "", foreground: str = "") -> None:
+        self._var = tk.StringVar(value=text)
+        super().__init__(master, textvariable=self._var, state="readonly", takefocus=False)
+        self._apply_color(foreground)
+
+    def _apply_color(self, color: str) -> None:
+        roles = {v.lower(): k for k, v in TH.palette().items()}
+        role = roles.get((color or "").lower(), "muted")
+        if role not in ("text", "muted", "good", "warn", "info", "danger"):
+            role = "muted"
+        ttk.Entry.configure(self, style=f"Status{role.capitalize()}.TEntry")
+
+    def configure(self, cnf=None, **kw):  # type: ignore[override]
+        if "text" in kw:
+            self._var.set(kw.pop("text"))
+            self.icursor(0)
+            self.xview_moveto(0)
+        if "foreground" in kw:
+            self._apply_color(kw.pop("foreground"))
+        if kw or cnf:
+            return ttk.Entry.configure(self, cnf, **kw)
+        return None
+
+    config = configure
+
+    def cget(self, key):  # type: ignore[override]
+        if key == "text":
+            return self._var.get()
+        return ttk.Entry.cget(self, key)
+
+
 def stars(n: int) -> str:
     return "●" * n + "○" * (5 - n) if n else "—"
 
@@ -135,6 +170,10 @@ class App:
         self.theme.listeners.append(self._on_theme)
         self.theme.apply("dark")                 # 再套一次：讓卡片裡的元件換成卡片底色
         self.root.after(150, lambda: TH.set_titlebar(self.root, TH.current() == "dark"))
+        if sys.platform == "win32" and not TH.titlebar_color_supported():
+            self.root.after(400, lambda: self.status.config(
+                text="提示：Windows 10 不支援自訂標題列顏色；想去掉藍色標題列，請到「設定 → 個人化 → 色彩」"
+                     "關閉「在標題列及視窗框線上顯示輔色」", foreground=GRAY))
         self.root.after(100, self._poll)
 
     # ------------------------------------------------------------------ 介面
@@ -297,20 +336,21 @@ class App:
         self.progress.pack(fill="x", pady=(2, 0))
         row = ttk.Frame(bottom)
         row.pack(fill="x", pady=(6, 0))
-        self.status = ttk.Label(row, text="準備就緒", foreground=GRAY)
-        self.status.pack(side="left")
+        # 按鈕先 pack（由右往左），狀態文字框再填滿剩下的空間 → 文字再長也不會蓋到按鈕
         self.open_btn = ttk.Button(row, text="開啟輸出資料夾", command=self._open_out, state="disabled")
         self.open_btn.pack(side="right")
         self.report_btn = ttk.Button(row, text="匯出報表", command=self._export_report)
-        self.report_btn.pack(side="right", padx=(0, 6))
+        self.report_btn.pack(side="right", padx=(0, 5))
         self.compare_btn = ttk.Button(row, text="一鍵比較", command=self._compare)
-        self.compare_btn.pack(side="right", padx=6)
+        self.compare_btn.pack(side="right", padx=(0, 5))
         self.cancel_btn = ttk.Button(row, text="取消", command=self._cancel, state="disabled")
-        self.cancel_btn.pack(side="right")
+        self.cancel_btn.pack(side="right", padx=(0, 5))
         self.start_btn = ttk.Button(row, text="開始壓縮", style="Accent.TButton", command=self._start)
-        self.start_btn.pack(side="right", padx=6)
+        self.start_btn.pack(side="right", padx=(0, 5))
         self.test_btn = ttk.Button(row, text="測試大小", command=self._test_size)
-        self.test_btn.pack(side="right")
+        self.test_btn.pack(side="right", padx=(0, 5))
+        self.status = StatusField(row, text="準備就緒", foreground=GRAY)
+        self.status.pack(side="left", fill="x", expand=True, padx=(0, 12))
 
     def _combo(self, parent, label: str, choices: list[C.Choice], default: str) -> ttk.Combobox:
         ttk.Label(parent, text=label).pack(anchor="w", pady=(8, 0))

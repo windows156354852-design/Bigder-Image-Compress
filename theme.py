@@ -241,7 +241,8 @@ class ThemeManager:
         st = f"{ctx}TButton"
         s.layout(st, [(el, {"sticky": "nsew", "children": [
             ("Button.padding", {"sticky": "nsew", "children": [("Button.label", {"sticky": "nsew"})]})]})])
-        s.configure(st, padding=(12, 4), foreground=p["text"], background=p["panel"], anchor="center")
+        # width=-4：最小 4 個字寬就好（clam 預設是 11 個字寬，按鈕會太寬）
+        s.configure(st, padding=(12, 3), width=-4, foreground=p["text"], background=p["panel"], anchor="center")
         s.map(st, foreground=[("disabled", p["disabled_fg"])])
 
         acc = {
@@ -254,7 +255,7 @@ class ThemeManager:
         st = f"{ctx}Accent.TButton"
         s.layout(st, [(el, {"sticky": "nsew", "children": [
             ("Button.padding", {"sticky": "nsew", "children": [("Button.label", {"sticky": "nsew"})]})]})])
-        s.configure(st, padding=(18, 6), foreground=p["on_accent"], font=self.font_b, anchor="center")
+        s.configure(st, padding=(16, 4), width=-4, foreground=p["on_accent"], font=self.font_b, anchor="center")
         s.map(st, foreground=[("disabled", p["disabled_fg"])])
 
         # 小方鈕（預覽收合箭頭等）
@@ -275,6 +276,14 @@ class ThemeManager:
             ("Entry.padding", {"sticky": "nsew", "children": [("Entry.textarea", {"sticky": "nsew"})]})]})])
         s.configure(st, padding=(8, 2), foreground=p["text"], fieldbackground=p["input"])
         s.map(st, foreground=[("disabled", p["disabled_fg"])])
+
+        if ctx == "":
+            for role in ("text", "muted", "good", "warn", "info", "danger"):
+                st_role = f"Status{role.capitalize()}.TEntry"
+                s.layout(st_role, s.layout("TEntry"))
+                s.configure(st_role, padding=(8, 1), foreground=p[role], fieldbackground=p["input"],
+                            selectbackground=p["accent"], selectforeground=p["on_accent"])
+                s.map(st_role, foreground=[("readonly", p[role])], fieldbackground=[("readonly", p["input"])])
 
         arrow = self._element(f"{ctx}combo.downarrow", theme, {
             "": chevron(22, 22, p["muted"], p["input"]),
@@ -335,15 +344,29 @@ class ThemeManager:
         s.map("Treeview.Heading", background=[("active", p["hover"])])
 
     def _notebook(self, p):
+        """頁籤：每個頁籤都是有外框的圓角方塊；選取中的頁籤用強調色外框。"""
         s = self.style
+        theme = _current
+
+        def tab(fill, outline, width=1):
+            # 左右各留 3px，讓相鄰的頁籤之間有間隔
+            img = Image.new("RGBA", (40, 32), _rgba(p["bg"]))
+            img.paste(rounded(34, 32, RADIUS, fill, outline, p["bg"], bw=width), (3, 0))
+            return img
+
+        el = self._element("tab", theme, {
+            "": tab(p["bg"], p["border"]),
+            "active": tab(p["hover"], p["muted"]),
+            "selected": tab(p["panel"], p["accent"], 2),
+        }, border=(10, 10), sticky="nsew")
         s.configure("TNotebook", background=p["bg"], bordercolor=p["bg"], lightcolor=p["bg"],
-                    darkcolor=p["bg"], tabmargins=(0, 4, 0, 0), borderwidth=0)
-        s.configure("TNotebook.Tab", background=p["bg"], foreground=p["muted"], bordercolor=p["bg"],
-                    lightcolor=p["bg"], darkcolor=p["bg"], padding=(18, 8), font=self.font_b)
-        s.map("TNotebook.Tab",
-              background=[("selected", p["panel"]), ("active", p["hover"])],
-              foreground=[("selected", p["text"]), ("active", p["text"])],
-              lightcolor=[("selected", p["panel"])], bordercolor=[("selected", p["panel"])])
+                    darkcolor=p["bg"], tabmargins=(0, 2, 0, 6), borderwidth=0)
+        s.layout("TNotebook.Tab", [(el, {"sticky": "nswe", "children": [
+            ("Notebook.padding", {"side": "top", "sticky": "nswe", "children": [
+                ("Notebook.label", {"side": "top", "sticky": ""})]})]})])
+        s.configure("TNotebook.Tab", background=p["bg"], foreground=p["muted"], padding=(20, 7), font=self.font_b)
+        s.map("TNotebook.Tab", background=[("selected", p["panel"]), ("active", p["hover"])],
+              foreground=[("selected", p["text"]), ("active", p["text"])])
 
     def _scrollbar(self, p):
         s = self.style
@@ -452,6 +475,20 @@ def _colorref(hex_color: str) -> int:
     """#RRGGBB → Windows 用的 0x00BBGGRR。"""
     r, g, b, _ = _rgba(hex_color)
     return (b << 16) | (g << 8) | r
+
+
+def windows_build() -> int:
+    """Windows 的組建編號：22000 以上是 Windows 11。不是 Windows 時回傳 0。"""
+    if sys.platform != "win32":
+        return 0
+    try:
+        return int(sys.getwindowsversion().build)
+    except Exception:
+        return 0
+
+
+def titlebar_color_supported() -> bool:
+    return windows_build() >= 22000
 
 
 def set_titlebar(win: tk.Misc, dark: bool) -> None:

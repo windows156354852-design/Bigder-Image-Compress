@@ -144,14 +144,20 @@ class Options:
     keep_icc: bool = True                  # v1 固定保留，避免顏色跑掉
     background: tuple[int, int, int] = (255, 255, 255)  # 透明轉 JPG 時的背景色
     # 輸出與檔案管理（不影響壓縮結果，只影響存到哪裡、叫什麼名字）
-    output_dir: Optional[str] = None       # None＝原資料夾底下的 compressed\
-    keep_structure: bool = True            # 指定資料夾時，保留拖進來的資料夾結構
-    name_mode: str = "orig"                # orig 原檔名／suffix 加後綴／seq 流水號／date 日期＋原檔名
-    name_text: str = "_compressed"         # 後綴文字，或流水號的前綴
+    output_mode: str = "path"              # path＝存到路徑欄的位置；same＝存回原資料夾
+    output_dir: str = OUTPUT_DIR_NAME      # 相對路徑（例如 compressed）＝每張圖所在資料夾裡的子資料夾；
+                                           # 完整路徑（例如 D:\\Pictures\\Compressed）＝存到那個資料夾
+    keep_structure: bool = True            # 存到完整路徑時，保留拖進來的資料夾結構
+    overwrite: bool = False                # 覆蓋原檔：原圖移到資源回收筒，壓好的檔案放回原位置
+    name_custom: bool = False              # False＝保留原檔名；True＝自訂命名規則
+    name_prefix: str = ""
+    name_suffix: str = "_compressed"
+    name_seq: str = "none"                 # none／seq 序號／mdate 修改日期／today 今天日期
     seq_start: int = 1
     keep_dates: bool = False               # 保留原檔的修改日期
 
-    OUTPUT_FIELDS = ("output_dir", "keep_structure", "name_mode", "name_text", "seq_start", "keep_dates")
+    OUTPUT_FIELDS = ("output_mode", "output_dir", "keep_structure", "overwrite", "name_custom", "name_prefix",
+                     "name_suffix", "name_seq", "seq_start", "keep_dates")
 
     def encode_key(self) -> tuple:
         """只看「會影響壓縮結果」的設定（測試大小的結果能不能沿用就看這個）。"""
@@ -479,32 +485,71 @@ def safe_name(text: str) -> str:
 
 def output_target(src: Path, opts: Options, root: Optional[Path] = None, index: int = 0) -> tuple[Path, str]:
     """決定輸出的資料夾和檔名（不含副檔名）。
-    root：使用者拖進來的資料夾（單獨拖的檔案是 None）；index：批次中的第幾張（流水號用，從 0 開始）。"""
-    if opts.output_dir:
-        folder = Path(opts.output_dir)
-        if opts.keep_structure and root is not None:
-            try:
-                folder = folder / root.name / src.parent.relative_to(root)
-            except ValueError:
-                pass
+    root：使用者拖進來的資料夾（單獨拖的檔案是 None）；index：批次中的第幾張（序號用，從 0 開始）。"""
+    if opts.overwrite:
+        return src.parent, src.stem                   # 覆蓋原檔：同資料夾、同檔名（實際寫入見 _overwrite_original）
+    if opts.output_mode == "same":
+        folder = src.parent
     else:
-        folder = output_dir_for(src)
+        target = Path((opts.output_dir or "").strip() or OUTPUT_DIR_NAME)
+        if target.is_absolute():                      # 完整路徑：全部存到同一個資料夾
+            folder = target
+            if opts.keep_structure and root is not None:
+                try:
+                    folder = folder / root.name / src.parent.relative_to(root)
+                except ValueError:
+                    pass
+        else:                                         # 相對路徑：每張圖所在資料夾裡的子資料夾
+            folder = src.parent / target
 
-    text = safe_name(opts.name_text or "")
-    if opts.name_mode == "suffix":
-        stem = f"{src.stem}{text}"
-    elif opts.name_mode == "seq":
-        stem = f"{text}{opts.seq_start + index:03d}"
-    elif opts.name_mode == "date":
-        try:
+    stem = src.stem
+    if opts.name_custom:
+        extra = ""
+        if opts.name_seq == "seq":
+            extra = f"_{opts.seq_start + index:02d}"
+        elif opts.name_seq in ("mdate", "today"):
             import datetime as _dt
-            stamp = _dt.datetime.fromtimestamp(src.stat().st_mtime).strftime("%Y%m%d")
-        except OSError:
-            stamp = "00000000"
-        stem = f"{stamp}_{src.stem}"
-    else:
-        stem = src.stem
+            try:
+                t = src.stat().st_mtime if opts.name_seq == "mdate" else _dt.datetime.now().timestamp()
+            except OSError:
+                t = _dt.datetime.now().timestamp()
+            extra = "_" + _dt.datetime.fromtimestamp(t).strftime("%Y%m%d")
+        stem = f"{safe_name(opts.name_prefix)}{src.stem}{safe_name(opts.name_suffix)}{extra}"
+    # 檔名跟原檔一樣時，write_unique 會自動加 (1)、(2)，絕不覆蓋
     return folder, (stem or src.stem)
+
+
+def send_to_trash(path: Path) -> None:
+    """把檔案移到資源回收筒（Windows）／垃圾桶。失敗會丟出例外。"""
+    try:
+        from send2trash import send2trash
+    except ImportError:
+        raise CompressError("缺少 send2trash 套件，無法把原圖移到資源回收筒")
+    send2trash(str(path))
+
+
+def _overwrite_original(src: Path, enc: "Encoded") -> Path:
+    """覆蓋原檔：①先寫成暫存檔 ②原圖移到資源回收筒 ③暫存檔改成原檔名。
+    第②步失敗就整張跳過，原圖完全不動。"""
+    ext = _EXT[enc.out_fmt]
+    if enc.out_fmt == "jpg" and src.suffix.lower() in (".jpg", ".jpeg", ".jpe", ".jfif"):
+        ext = src.suffix                              # 原本是 .jpeg 就維持 .jpeg，檔名完全不變
+    tmp = write_unique(src.parent, f"~{src.stem}.bigder-tmp", ext, enc.data)
+    try:
+        send_to_trash(src)
+    except Exception as e:
+        tmp.unlink(missing_ok=True)
+        if isinstance(e, CompressError):
+            raise
+        raise CompressError(f"原圖無法移到資源回收筒，這張已跳過，原圖沒有被更動（{e}）")
+    final = src.with_suffix(ext)
+    if final.exists():                                # 換了副檔名、剛好又有同名的「別的檔案」→ 不能蓋掉它
+        n = 1
+        while (cand := src.parent / f"{src.stem} ({n}){ext}").exists():
+            n += 1
+        final = cand
+    os.replace(tmp, final)
+    return final
 
 
 def write_unique(folder: Path, stem: str, ext: str, data: bytes) -> Path:
@@ -658,6 +703,18 @@ def compress_file(src: Path | str, opts: Options, allow_large: bool = False,
         res.before = src.stat().st_size
         keep, res.notes = _final_notes(src, enc, opts, res.before)
         res.out_fmt, res.quality_used = enc.out_fmt, enc.quality
+        if opts.overwrite:
+            if keep:                                  # 壓完反而變大：保留原檔，不覆蓋
+                res.notes = [n for n in res.notes if "直接複製原檔" not in n] + ["原檔已經很精簡，保留原檔不覆蓋"]
+                res.dst, res.after, res.ok = src, res.before, True
+                return
+            st = src.stat()
+            dst = _overwrite_original(src, enc)
+            if opts.keep_dates:
+                os.utime(dst, (st.st_atime, st.st_mtime))
+            res.notes.append("原圖已移到資源回收筒")
+            res.dst, res.after, res.ok = dst, dst.stat().st_size, True
+            return
         folder, stem = output_target(src, opts, root, index)
         if keep:
             dst = write_unique(folder, stem, src.suffix, src.read_bytes())
@@ -716,7 +773,7 @@ def collect_files(paths: list[str | Path]) -> list[Path]:
             for root, dirs, files in os.walk(p):
                 dirs[:] = sorted(d for d in dirs if d.lower() != OUTPUT_DIR_NAME)
                 for name in sorted(files):
-                    if Path(name).suffix.lower() in INPUT_EXTENSIONS:
+                    if Path(name).suffix.lower() in INPUT_EXTENSIONS and ".bigder-tmp" not in name:
                         add(Path(root) / name)
         elif p.exists():
             add(p)  # 直接選的檔案就算格式不支援也列出來，讓使用者看到原因

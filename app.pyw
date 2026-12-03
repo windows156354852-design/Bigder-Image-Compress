@@ -189,8 +189,15 @@ class App:
         self.info_compat = ttk.Label(info, text="", wraplength=300)
         self.info_compat.pack(anchor="w", pady=(4, 0))
 
-        # 最右：預覽（左邊一條窄欄放三角箭頭，可收起／展開）
-        pv_outer = ttk.Frame(top)
+        # 右半邊：上面是「輸入與輸出檔案管理」（橫跨清單和預覽），下面是清單＋預覽
+        rest = ttk.Frame(top, padding=(10, 0, 0, 0))
+        rest.pack(side="left", fill="both", expand=True)
+        self._build_output_panel(rest)
+        lower = ttk.Frame(rest)
+        lower.pack(fill="both", expand=True, pady=(6, 0))
+
+        # 預覽（在清單右邊；左邊一條窄欄放三角箭頭，可收起／展開）
+        pv_outer = ttk.Frame(lower)
         pv_outer.pack(side="right", fill="y", padx=(8, 0))
         toggle_bar = ttk.Frame(pv_outer, width=26)
         toggle_bar.pack(side="left", fill="y")
@@ -216,11 +223,9 @@ class App:
         self._preview_photo = None
         self._show_preview(None, 0)
 
-        # 中：拖放區 + 清單
-        right = ttk.Frame(top, padding=(10, 0, 0, 0))
+        # 清單
+        right = ttk.Frame(lower)
         right.pack(side="left", fill="both", expand=True)
-
-        self._build_output_panel(right)
         if DND_OK:   # 拖放：整個視窗都可以拖進來
             self.root.drop_target_register(DND_FILES)
             self.root.dnd_bind("<<Drop>>", self._on_drop)
@@ -229,7 +234,7 @@ class App:
                 cv.dnd_bind("<<Drop>>", self._on_drop)
 
         btns = ttk.Frame(right)
-        btns.pack(fill="x", pady=6)
+        btns.pack(fill="x", pady=(0, 6))
         ttk.Button(btns, text="清除清單", command=self._clear).pack(side="right")   # 先放，保證一定在最右邊
         ttk.Button(btns, text="選擇圖片", command=self._pick_files).pack(side="left")
         ttk.Button(btns, text="選擇資料夾", command=self._pick_folder).pack(side="left", padx=6)
@@ -586,134 +591,235 @@ class App:
         self.status.config(text="清單已清除", foreground=GRAY)
 
     # ------------------------------------------------------------------ 壓縮
-    def _options(self) -> C.Options:
+    def _options(self, check_output: bool = True) -> C.Options:
         """收集目前的設定。尺寸輸入有誤時丟出 ValueError（訊息直接給使用者看）。"""
         target = dict((c.key, v) for c, v in C.TARGET_CHOICES)[self._choice(self.target_combo).key]
         strip = dict((c.key, v) for c, v in C.EXIF_CHOICES)[self._choice(self.exif_combo).key]
         return C.Options(fmt=self._choice(self.fmt_combo).key, quality=int(self.quality.get()),
                          target_kb=target, strip_exif=strip, background=self.background,
-                         **self._size_fields(), **self._output_fields())
+                         **self._size_fields(), **self._output_fields(check=check_output))
 
-    # ------------------------------------------------------------------ 輸出與檔案管理
-    NAME_MODES = [("orig", "原檔名"), ("suffix", "原檔名＋後綴"), ("seq", "流水號"), ("date", "修改日期＋原檔名")]
+    # ------------------------------------------------------------------ 輸入與輸出檔案管理
+    SEQ_MODES = [("none", "（無）"), ("seq", "序號 01、02…"), ("mdate", "修改日期"), ("today", "今天日期")]
 
     def _build_output_panel(self, parent) -> None:
-        box = ttk.LabelFrame(parent, text=" 輸出與檔案管理 ", padding=(10, 6))
+        box = ttk.LabelFrame(parent, text=" 輸入與輸出檔案管理 ", padding=(10, 4, 10, 8))
         box.pack(fill="x")
-        box.columnconfigure(1, weight=1)
+        box.columnconfigure(0, weight=1, uniform="io")
+        box.columnconfigure(1, weight=1, uniform="io")
 
-        # ① 輸出位置
-        ttk.Label(box, text="輸出位置").grid(row=0, column=0, sticky="w", padx=(0, 8))
-        self.out_mode = tk.StringVar(value="default")
-        self.out_dir = tk.StringVar(value="")
-        r0 = ttk.Frame(box)
-        r0.grid(row=0, column=1, sticky="ew")
-        ttk.Radiobutton(r0, text="原資料夾裡的 compressed", value="default", variable=self.out_mode,
-                        command=self._on_output_change).pack(side="left")
-        ttk.Radiobutton(r0, text="指定資料夾：", value="custom", variable=self.out_mode,
-                        command=self._on_output_change).pack(side="left", padx=(10, 0))
-        ttk.Button(r0, text="選擇…", width=6, command=self._pick_out_dir).pack(side="left")
-        self.out_dir_label = ttk.Label(r0, text="（尚未選擇）", foreground=GRAY)
-        self.out_dir_label.pack(side="left", padx=6)
+        # ── 左：輸出路徑（只有兩個選項）──
+        outp = ttk.LabelFrame(box, text=" 輸出路徑 ", padding=(8, 4))
+        outp.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        outp.columnconfigure(1, weight=1)
+        self.out_mode = tk.StringVar(value="path")
+        self.path_radio = ttk.Radiobutton(outp, value="path", variable=self.out_mode, command=self._on_output_change)
+        self.path_radio.grid(row=0, column=0, sticky="w")
+        self.out_dir = tk.StringVar(value=C.OUTPUT_DIR_NAME)
+        self.dir_history: list[str] = [C.OUTPUT_DIR_NAME]
+        self.out_dir_combo = ttk.Combobox(outp, textvariable=self.out_dir, values=self.dir_history)
+        self.out_dir_combo.grid(row=0, column=1, sticky="ew")
+        self.out_dir_combo.bind("<<ComboboxSelected>>", lambda _e: self._select_out_mode("path"))
+        self.out_dir_combo.bind("<KeyRelease>", lambda _e: self._select_out_mode("path"))
+        self.browse_btn = ttk.Button(outp, text="瀏覽", width=6, command=self._pick_out_dir)
+        self.browse_btn.grid(row=0, column=2, padx=(6, 0))
+        self.same_radio = ttk.Radiobutton(outp, text="儲存至原資料夾", value="same", variable=self.out_mode,
+                                          command=self._on_output_change)
+        self.same_radio.grid(row=1, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        self.out_hint = ttk.Label(outp, text="", foreground=GRAY, justify="left")
+        self.out_hint.grid(row=2, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        outp.bind("<Configure>", lambda e: self.out_hint.config(wraplength=max(e.width - 20, 150)))
 
-        # ② 保留子資料夾結構　④ 保留修改日期
-        self.keep_structure = tk.BooleanVar(value=True)
-        self.keep_dates = tk.BooleanVar(value=False)
-        r1 = ttk.Frame(box)
-        r1.grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
-        self.keep_structure_cb = ttk.Checkbutton(r1, text="保留子資料夾結構（指定資料夾時）",
-                                                 variable=self.keep_structure, command=self._on_output_change)
-        self.keep_structure_cb.pack(side="left")
-        ttk.Checkbutton(r1, text="保留原檔的修改日期（相簿排序不會亂）", variable=self.keep_dates,
-                        command=self._on_output_change).pack(side="left", padx=(16, 0))
-
-        # ③ 檔名規則
-        ttk.Label(box, text="檔名規則").grid(row=2, column=0, sticky="w", padx=(0, 8), pady=(4, 0))
-        r2 = ttk.Frame(box)
-        r2.grid(row=2, column=1, sticky="ew", pady=(4, 0))
-        self.name_mode = ttk.Combobox(r2, state="readonly", width=16, values=[t for _, t in self.NAME_MODES])
-        self.name_mode.current(0)
-        self.name_mode.pack(side="left")
-        self.name_mode.bind("<<ComboboxSelected>>", lambda _e: self._on_output_change())
-        self.name_text_label = ttk.Label(r2, text="")
-        self.name_text_label.pack(side="left", padx=(8, 2))
-        self.name_text = tk.StringVar(value="_compressed")
-        self.name_text_entry = ttk.Entry(r2, textvariable=self.name_text, width=12)
-        self.name_text_entry.pack(side="left")
-        self.seq_label = ttk.Label(r2, text="從")
+        # ── 右：檔名變更與命名規則（最下面是覆蓋原檔、保留修改日期）──
+        namep = ttk.LabelFrame(box, text=" 檔名變更與命名規則 ", padding=(8, 4))
+        namep.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        for c in range(3):
+            namep.columnconfigure(c, weight=1, uniform="nm")
+        self.name_custom = tk.BooleanVar(value=False)
+        rr = ttk.Frame(namep)
+        rr.grid(row=0, column=0, columnspan=3, sticky="w")
+        self.keep_name_radio = ttk.Radiobutton(rr, text="保留原檔名", value=False, variable=self.name_custom,
+                                               command=self._on_output_change)
+        self.keep_name_radio.pack(side="left")
+        self.custom_name_radio = ttk.Radiobutton(rr, text="自訂命名規則", value=True, variable=self.name_custom,
+                                                 command=self._on_output_change)
+        self.custom_name_radio.pack(side="left", padx=(14, 0))
+        for c, t in enumerate(("前綴", "後綴", "序號／日期")):
+            ttk.Label(namep, text=t).grid(row=1, column=c, sticky="w", pady=(4, 0), padx=(0 if c == 0 else 6, 0))
+        self.name_prefix = tk.StringVar(value="")
+        self.name_suffix = tk.StringVar(value="_compressed")
+        self.prefix_entry = ttk.Entry(namep, textvariable=self.name_prefix, width=8)
+        self.prefix_entry.grid(row=2, column=0, sticky="ew")
+        self.suffix_entry = ttk.Entry(namep, textvariable=self.name_suffix, width=8)
+        self.suffix_entry.grid(row=2, column=1, sticky="ew", padx=(6, 0))
+        self.seq_combo = ttk.Combobox(namep, state="readonly", width=10, values=[t for _, t in self.SEQ_MODES])
+        self.seq_combo.current(0)
+        self.seq_combo.grid(row=2, column=2, sticky="ew", padx=(6, 0))
+        self.seq_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_output_change())
+        seq_row = ttk.Frame(namep)
+        seq_row.grid(row=3, column=2, sticky="w", padx=(6, 0), pady=(2, 0))
         self.seq_start = tk.StringVar(value="1")
-        self.seq_entry = ttk.Entry(r2, textvariable=self.seq_start, width=5)
-        self._name_anchor = ttk.Frame(r2)          # 排版用：輸入欄都插在它前面
-        self._name_anchor.pack(side="left")
-        self.name_example = ttk.Label(box, text="", foreground=BLUE, justify="left")
-        self.name_example.grid(row=3, column=1, sticky="w")
-        box.bind("<Configure>", lambda e: self.name_example.config(wraplength=max(e.width - 110, 150)))
-        for v in (self.name_text, self.seq_start):
+        ttk.Label(seq_row, text="從").pack(side="left")
+        self.seq_entry = ttk.Entry(seq_row, textvariable=self.seq_start, width=4)
+        self.seq_entry.pack(side="left", padx=(2, 0))
+        ttk.Label(seq_row, text="開始").pack(side="left", padx=(2, 0))
+        self._seq_row = seq_row
+        self.name_example = ttk.Label(namep, text="", foreground=BLUE, justify="left")
+        self.name_example.grid(row=4, column=0, columnspan=3, sticky="w", pady=(4, 0))
+
+        # 覆蓋原檔（勾選）＋保留修改日期
+        self.overwrite = tk.BooleanVar(value=False)
+        self.keep_dates = tk.BooleanVar(value=False)
+        ow = ttk.Frame(namep)
+        ow.grid(row=5, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        ttk.Checkbutton(ow, text="覆蓋原檔", variable=self.overwrite, command=self._on_output_change).pack(side="left")
+        ttk.Checkbutton(ow, text="保留原檔修改日期", variable=self.keep_dates,
+                        command=self._on_output_change).pack(side="left", padx=(16, 0))
+        self.overwrite_warn = ttk.Label(namep, text="", foreground=RED, justify="left")
+        self.overwrite_warn.grid(row=6, column=0, columnspan=3, sticky="w")
+        namep.bind("<Configure>", lambda e: [w.config(wraplength=max(e.width - 20, 150))
+                                             for w in (self.name_example, self.overwrite_warn)])
+        for v in (self.name_prefix, self.name_suffix, self.seq_start, self.out_dir):
             v.trace_add("write", lambda *_: self._on_output_change())
+        self._on_output_change()
+
+    def _select_out_mode(self, mode: str) -> None:
+        self.out_mode.set(mode)
         self._on_output_change()
 
     def _pick_out_dir(self) -> None:
         d = filedialog.askdirectory(title="選擇輸出資料夾")
         if d:
-            self.out_dir.set(d)
-            self.out_mode.set("custom")
-            self._on_output_change()
+            self.out_dir.set(str(Path(d)))
+            self._remember_dir(str(Path(d)))
+            self._select_out_mode("path")
+
+    def _remember_dir(self, d: str) -> None:
+        """記住最近用過的輸出路徑（最多 10 個），路徑欄可以下拉選擇；compressed 永遠在最上面。"""
+        d = d.strip()
+        if not d or d == C.OUTPUT_DIR_NAME:
+            return
+        if d in self.dir_history:
+            self.dir_history.remove(d)
+        self.dir_history.insert(1, d)
+        del self.dir_history[11:]
+        self.out_dir_combo.config(values=self.dir_history)
 
     def _on_output_change(self) -> None:
-        custom = self.out_mode.get() == "custom"
-        d = self.out_dir.get()
-        short = d
-        if d:
-            parts = Path(d).parts
-            short = d if len(d) <= 22 else "…\\" + "\\".join(parts[-2:]) if len(parts) > 2 else d
-            if len(short) > 26:
-                short = "…" + short[-25:]
-        self.out_dir_label.config(text=short if d else "（尚未選擇）", foreground="" if d else GRAY)
-        self.keep_structure_cb.state(["!disabled"] if custom else ["disabled"])
-        mode = self.NAME_MODES[self.name_mode.current()][0]
-        # 依檔名規則顯示需要的輸入欄
-        for w in (self.name_text_label, self.name_text_entry, self.seq_label, self.seq_entry):
-            w.pack_forget()
-        if mode in ("suffix", "seq"):
-            self.name_text_label.config(text="後綴" if mode == "suffix" else "前綴")
-            self.name_text_label.pack(side="left", padx=(8, 2), before=self._name_anchor)
-            self.name_text_entry.pack(side="left", before=self._name_anchor)
-            if mode == "seq" and self.name_text.get() == "_compressed":
-                self.name_text.set("圖片_")
-            if mode == "suffix" and self.name_text.get() == "圖片_":
-                self.name_text.set("_compressed")
-        if mode == "seq":
-            self.seq_label.pack(side="left", padx=(8, 2), before=self._name_anchor)
-            self.seq_entry.pack(side="left", before=self._name_anchor)
+        if not hasattr(self, "overwrite_warn"):
+            return
+        overwrite = bool(self.overwrite.get())
+        custom_name = bool(self.name_custom.get()) and not overwrite
+        # 勾了覆蓋原檔：輸出位置和檔名規則都用不到，先變灰
+        for w in (self.path_radio, self.same_radio, self.browse_btn, self.keep_name_radio, self.custom_name_radio):
+            w.state(["disabled"] if overwrite else ["!disabled"])
+        self.out_dir_combo.state(["disabled"] if overwrite else ["!disabled"])
+        for w in (self.prefix_entry, self.suffix_entry):
+            w.state(["!disabled"] if custom_name else ["disabled"])
+        self.seq_combo.state(["!disabled", "readonly"] if custom_name else ["disabled"])
+        seq = self.SEQ_MODES[self.seq_combo.current()][0]
+        if custom_name and seq == "seq":
+            self._seq_row.grid()
+        else:
+            self._seq_row.grid_remove()
+
+        self.overwrite_warn.config(text="⚠覆蓋原檔：壓縮後的檔案會取代原圖。原圖會移到資源回收筒，"
+                                        "需要時可以從回收筒還原。" if overwrite else "")
+        d = self.out_dir.get().strip() or C.OUTPUT_DIR_NAME
+        if overwrite:
+            hint = "已勾選「覆蓋原檔」，不使用這裡的設定"
+        elif self.out_mode.get() == "same":
+            hint = "存在原圖旁邊；檔名相同時會自動加上 (1)、(2)，不會蓋掉原圖"
+        elif Path(d).is_absolute():
+            hint = f"全部存到 {d}（拖進資料夾時會保留子資料夾結構）"
+        else:
+            hint = f"存在每張圖所在資料夾裡的「{d}」資料夾"
+        self.out_hint.config(text=hint)
+
+        # 範例
         try:
-            fields = self._output_fields()
-            src = Path(self._current_path() or "IMG_1234.jpg")
+            fields = self._output_fields(check=False)
+            cur = self._current_path()
+            src = Path(cur) if cur else Path("image_01.jpg")
+            fields["overwrite"] = False
             opts = C.Options(**fields)
-            if not src.exists():
-                opts.name_mode = "seq" if mode == "seq" else ("suffix" if mode == "suffix" else "orig")
-            _, stem = C.output_target(src, opts, None, 0)
-            if mode == "date" and not src.exists():
-                stem = f"20261203_{src.stem}"
+            stem = C.output_target(src, opts, None, 0)[1] if src.exists() else self._example_stem(src, opts)
             fmt = self._choice(self.fmt_combo).key if hasattr(self, "fmt_combo") else "jpg"
             ext = C._EXT.get(fmt, src.suffix.lower() or ".jpg")
-            self.name_example.config(text=f"例：{stem}{ext}", foreground=BLUE)
+            if overwrite:
+                self.name_example.config(text=f"範例：{src.name} → {src.stem}{ext}（取代原檔）", foreground=ORANGE)
+            else:
+                name = f"{stem}{ext}"
+                if self.out_mode.get() == "same" and name.lower() == src.name.lower():
+                    name = f"{stem} (1){ext}"
+                self.name_example.config(text=f"範例：{src.name} → {name}", foreground=BLUE)
         except ValueError as e:
             self.name_example.config(text=f"⚠ {e}", foreground=RED)
 
-    def _output_fields(self) -> dict:
-        mode = self.NAME_MODES[self.name_mode.current()][0]
+    def _confirm_overwrite(self, count: int) -> bool:
+        """覆蓋原檔前的確認視窗（一次確認整批）。勾「不再提醒」後，這次開啟程式期間不再詢問。"""
+        if getattr(self, "_skip_overwrite_confirm", False):
+            return True
+        dlg = tk.Toplevel(self.root)
+        dlg.title("確認覆蓋原檔")
+        dlg.transient(self.root)
+        dlg.resizable(False, False)
+        frm = ttk.Frame(dlg, padding=18)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text=f"即將用壓縮後的檔案取代 {count} 張原圖。", font=FONT_B).pack(anchor="w")
+        ttk.Label(frm, text="原圖會移到資源回收筒，需要時可以從回收筒還原。\n"
+                            "無法移到回收筒的圖片（例如網路磁碟）會自動跳過，原圖不會被更動。",
+                  justify="left").pack(anchor="w", pady=(8, 10))
+        dont_ask = tk.BooleanVar(value=False)
+        ttk.Checkbutton(frm, text="我了解，這次開啟程式期間不再提醒", variable=dont_ask).pack(anchor="w")
+        result = {"ok": False}
+
+        def done(ok: bool) -> None:
+            result["ok"] = ok
+            if ok and dont_ask.get():
+                self._skip_overwrite_confirm = True
+            dlg.destroy()
+
+        btns = ttk.Frame(frm)
+        btns.pack(fill="x", pady=(14, 0))
+        ok_btn = ttk.Button(btns, text="確定覆蓋", command=lambda: done(True))
+        ok_btn.pack(side="right")
+        cancel = ttk.Button(btns, text="取消", command=lambda: done(False))
+        cancel.pack(side="right", padx=(0, 8))
+        dlg.protocol("WM_DELETE_WINDOW", lambda: done(False))
+        dlg.bind("<Escape>", lambda _e: done(False))
+        cancel.focus_set()                         # 預設停在「取消」，避免按 Enter 誤觸
+        dlg.update_idletasks()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - dlg.winfo_width()) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - dlg.winfo_height()) // 3
+        dlg.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        self._overwrite_dialog = dlg
+        dlg.grab_set()
+        self.root.wait_window(dlg)
+        return result["ok"]
+
+    @staticmethod
+    def _example_stem(src: Path, opts: C.Options) -> str:
+        """清單沒有圖片時，用假的檔名示範命名規則。"""
+        if not opts.name_custom:
+            return src.stem
+        extra = {"seq": f"_{opts.seq_start:02d}", "mdate": "_20261203", "today": "_20261203"}.get(opts.name_seq, "")
+        return f"{C.safe_name(opts.name_prefix)}{src.stem}{C.safe_name(opts.name_suffix)}{extra}"
+
+    def _output_fields(self, check: bool = True) -> dict:
         try:
             start = int(self.seq_start.get().strip() or "1")
         except ValueError:
-            raise ValueError("流水號起始請輸入整數")
+            raise ValueError("序號起始請輸入整數")
         if start < 0:
-            raise ValueError("流水號起始不能是負數")
-        custom = self.out_mode.get() == "custom"
-        if custom and not self.out_dir.get():
-            raise ValueError("請先按「選擇…」指定輸出資料夾")
-        return {"output_dir": self.out_dir.get() if custom else None,
-                "keep_structure": bool(self.keep_structure.get()),
-                "name_mode": mode, "name_text": self.name_text.get(), "seq_start": start,
+            raise ValueError("序號起始不能是負數")
+        overwrite = bool(self.overwrite.get())
+        return {"output_mode": self.out_mode.get(),
+                "output_dir": self.out_dir.get().strip() or C.OUTPUT_DIR_NAME,
+                "keep_structure": True, "overwrite": overwrite,
+                "name_custom": bool(self.name_custom.get()),
+                "name_prefix": self.name_prefix.get(), "name_suffix": self.name_suffix.get(),
+                "name_seq": self.SEQ_MODES[self.seq_combo.current()][0], "seq_start": start,
                 "keep_dates": bool(self.keep_dates.get())}
 
     def _update_empty_hint(self) -> None:
@@ -971,9 +1077,9 @@ class App:
             messagebox.showinfo(APP_NAME, "請先拖入或選擇圖片")
             return
         try:
-            opts = self._options()
+            opts = self._options(check_output=(mode == "compress"))
         except ValueError as e:
-            messagebox.showwarning(APP_NAME, f"尺寸設定有誤：{e}")
+            messagebox.showwarning(APP_NAME, f"設定有誤：{e}")
             return
         cached: dict[str, C.Encoded] = {}
         if mode == "compress":
@@ -986,6 +1092,10 @@ class App:
                 old = self.estimates.pop(p, None)
                 if old and old[1] is not None:
                     self.est_bytes -= len(old[1].data)
+        if mode == "compress" and opts.overwrite and not self._confirm_overwrite(len(paths)):
+            return
+        if opts.output_mode == "path" and opts.output_dir:
+            self._remember_dir(opts.output_dir)
         self.run_mode = mode
         self.cancel.clear()
         self._set_running(True)
@@ -1138,9 +1248,9 @@ class App:
         if not path:
             return
         try:
-            opts = self._options()
+            opts = self._options(check_output=False)
         except ValueError as e:
-            messagebox.showwarning(APP_NAME, f"尺寸設定有誤：{e}")
+            messagebox.showwarning(APP_NAME, f"設定有誤：{e}")
             return
         CompareWindow(self, Path(path), opts)
 

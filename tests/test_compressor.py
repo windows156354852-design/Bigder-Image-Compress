@@ -395,46 +395,124 @@ def test_png8_target_size(folder):
 def test_output_dir_keep_structure_suffix_and_dates(folder, tmp_path_factory):
     srcdir = folder / "相簿"
     (srcdir / "旅行").mkdir(parents=True)
-    a = save(noisy_rgb(100, 80), srcdir / "a.jpg", quality=95)
+    save(noisy_rgb(100, 80), srcdir / "a.jpg", quality=95)
     b = save(noisy_rgb(100, 80, seed=3), srcdir / "旅行" / "b.jpg", quality=95)
     old = 1_600_000_000
     os.utime(b, (old, old))
     out = tmp_path_factory.mktemp("輸出")
     items = C.collect_files_with_roots([srcdir])
-    assert {p.name for p, _ in items} == {"a.jpg", "b.jpg"}
-    opts = C.Options(fmt="jpg", quality=60, output_dir=str(out), keep_structure=True,
-                     name_mode="suffix", name_text="_小", keep_dates=True)
+    opts = C.Options(fmt="jpg", quality=60, output_mode="path", output_dir=str(out), keep_structure=True,
+                     name_custom=True, name_suffix="_小", keep_dates=True)
     res = [C.compress_file(p, opts, root=r) for p, r in items]
-    names = sorted(str(r.dst.relative_to(out)).replace("\\\\", "/") for r in res)
+    names = sorted(r.dst.relative_to(out).as_posix() for r in res)
     assert names == ["相簿/a_小.jpg", "相簿/旅行/b_小.jpg"]
     rb = next(r for r in res if r.src.name == "b.jpg")
     assert int(rb.dst.stat().st_mtime) == old
 
 
-def test_name_seq_and_date(folder):
-    src = save(noisy_rgb(50, 50), folder / "x.jpg", quality=95)
-    r = C.compress_file(src, C.Options(fmt="jpg", name_mode="seq", name_text="旅遊_", seq_start=5), index=2)
-    assert r.dst.name == "旅遊_007.jpg"
-    r = C.compress_file(src, C.Options(fmt="jpg", name_mode="date"))
-    assert len(r.dst.stem) == 8 + 1 + 1 and r.dst.stem.endswith("_x")
+def test_custom_name_prefix_suffix_seq_and_date(folder):
+    src = save(noisy_rgb(50, 50), folder / "image.jpg", quality=95)
+    o = C.Options(fmt="webp", name_custom=True, name_prefix="旅遊_", name_suffix="_compressed",
+                  name_seq="seq", seq_start=5)
+    r = C.compress_file(src, o, index=2)
+    assert r.dst.name == "旅遊_image_compressed_07.webp"
+    r = C.compress_file(src, C.Options(fmt="jpg", name_custom=True, name_suffix="", name_seq="mdate"))
+    assert r.dst.stem.startswith("image_") and len(r.dst.stem) == len("image_") + 8
+
+
+def test_keep_original_name(folder):
+    src = save(noisy_rgb(50, 50), folder / "keep.jpg", quality=95)
+    r = C.compress_file(src, C.Options(fmt="jpg", name_custom=False, name_prefix="X"))
+    assert r.dst.name == "keep.jpg" and r.dst.parent.name == "compressed"
 
 
 def test_bad_chars_in_name_text(folder):
     src = save(noisy_rgb(50, 50), folder / "y.jpg", quality=95)
-    r = C.compress_file(src, C.Options(fmt="jpg", name_mode="suffix", name_text='_a:b*?'))
+    r = C.compress_file(src, C.Options(fmt="jpg", name_custom=True, name_suffix='_a:b*?'))
     assert r.ok and r.dst.name == "y_a_b__.jpg"
 
 
-def test_output_to_same_folder_never_overwrites(folder):
+def test_same_folder_auto_numbers_and_never_overwrites(folder):
     src = save(noisy_rgb(80, 60), folder / "same.jpg", quality=95)
     before = src.read_bytes()
-    r = C.compress_file(src, C.Options(fmt="jpg", quality=40, output_dir=str(folder)))
-    assert r.ok and r.dst != src and src.read_bytes() == before
+    r = C.compress_file(src, C.Options(fmt="jpg", quality=40, output_mode="same"))
+    assert r.ok and r.dst.parent == folder and r.dst.name == "same (1).jpg"   # 系統預設的 (1)
+    assert src.read_bytes() == before
+    r = C.compress_file(src, C.Options(fmt="webp", output_mode="same"))
+    assert r.dst.name == "same.webp"                                         # 副檔名不同就不用加
+
+
+def test_relative_path_is_subfolder_of_each_image(folder):
+    (folder / "a").mkdir()
+    (folder / "b").mkdir()
+    s1 = save(noisy_rgb(50, 50), folder / "a" / "1.jpg", quality=95)
+    s2 = save(noisy_rgb(50, 50), folder / "b" / "2.jpg", quality=95)
+    o = C.Options(fmt="jpg", output_dir="縮小版")
+    assert C.compress_file(s1, o).dst.parent == folder / "a" / "縮小版"
+    assert C.compress_file(s2, o).dst.parent == folder / "b" / "縮小版"
+    assert C.compress_file(s1, C.Options(fmt="jpg", output_dir="  ")).dst.parent.name == "compressed"
+
+
+@pytest.fixture
+def fake_trash(folder, monkeypatch):
+    """假的資源回收筒：把檔案搬到 trash 資料夾，方便檢查。"""
+    trash = folder / "_trash"
+    trash.mkdir()
+
+    def move(p):
+        Path(p).rename(trash / Path(p).name)
+    monkeypatch.setattr(C, "send_to_trash", move)
+    return trash
+
+
+def test_overwrite_same_format_replaces_and_trashes_original(folder, fake_trash):
+    src = save(noisy_rgb(400, 300), folder / "photo.jpg", quality=95)
+    before = src.read_bytes()
+    r = C.compress_file(src, C.Options(fmt="jpg", quality=40, overwrite=True))
+    assert r.ok and r.dst == src and src.exists()
+    assert src.read_bytes() != before and r.after < len(before)
+    assert (fake_trash / "photo.jpg").read_bytes() == before        # 原圖在回收筒，可以還原
+    assert not list(folder.glob("~*"))                                # 暫存檔不留
+    assert any("資源回收筒" in n for n in r.notes)
+
+
+def test_overwrite_format_change(folder, fake_trash):
+    src = save(noisy_rgb(400, 300), folder / "pic.jpg", quality=95)
+    r = C.compress_file(src, C.Options(fmt="webp", overwrite=True))
+    assert r.ok and r.dst == folder / "pic.webp" and not src.exists()
+    assert (fake_trash / "pic.jpg").exists()
+
+
+def test_overwrite_does_not_clobber_other_existing_file(folder, fake_trash):
+    src = save(noisy_rgb(200, 150), folder / "x.jpg", quality=95)
+    other = save(noisy_rgb(50, 50, seed=9), folder / "x.webp")
+    other_bytes = other.read_bytes()
+    r = C.compress_file(src, C.Options(fmt="webp", overwrite=True))
+    assert r.dst.name == "x (1).webp" and other.read_bytes() == other_bytes
+
+
+def test_overwrite_trash_failure_keeps_original(folder, monkeypatch):
+    src = save(noisy_rgb(200, 150), folder / "keep.jpg", quality=95)
+    before = src.read_bytes()
+
+    def fail(p):
+        raise OSError("這個磁碟沒有資源回收筒")
+    monkeypatch.setattr(C, "send_to_trash", fail)
+    r = C.compress_file(src, C.Options(fmt="jpg", quality=40, overwrite=True))
+    assert not r.ok and "跳過" in r.error
+    assert src.read_bytes() == before and not list(folder.glob("~*"))
+
+
+def test_overwrite_skips_when_result_bigger(folder, fake_trash):
+    src = save(noisy_rgb(200, 150), folder / "small.jpg", quality=30)
+    before = src.read_bytes()
+    r = C.compress_file(src, C.Options(fmt="jpg", quality=95, strip_exif=False, overwrite=True))
+    assert r.ok and src.read_bytes() == before and not any(fake_trash.iterdir())
 
 
 def test_encode_key_ignores_output_fields():
     a = C.Options(fmt="jpg", quality=70)
-    b = C.Options(fmt="jpg", quality=70, output_dir="X", name_mode="seq", keep_dates=True)
+    b = C.Options(fmt="jpg", quality=70, output_mode="same", output_dir="X", name_custom=True, keep_dates=True)
     assert a.encode_key() == b.encode_key()
     assert a.encode_key() != C.Options(fmt="jpg", quality=71).encode_key()
 

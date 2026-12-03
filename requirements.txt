@@ -2,6 +2,7 @@
 pillow>=11.3        # 11.3 起內建 AVIF 支援
 pillow-heif         # 讀 iPhone 的 HEIC 照片
 tkinterdnd2         # 拖放檔案
+send2trash          # 覆蓋原檔時，把原圖移到資源回收筒
 
 # 開發／打包需要
 pytest

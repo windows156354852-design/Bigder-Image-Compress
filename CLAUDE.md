@@ -24,6 +24,7 @@
 |---|---|---|
 | 語言 | Python 3.12 | 跟 BigderKB 一樣，好維護 |
 | 介面 | tkinter + tkinterdnd2 | tkinter 內建；tkinterdnd2 支援拖放檔案 |
+| 介面主題 | ttk（clam 基底）＋ Pillow 畫的圓角圖片元件 | 深色／淺色即時切換；所有顏色集中在 `theme.py` 的 THEMES，不要在其他檔案寫死顏色 |
 | 圖片處理 | Pillow | 最常用的 Python 圖片套件 |
 | HEIC 支援 | pillow-heif | 讀 iPhone 照片 |
 | 資源回收筒 | send2trash | 覆蓋原檔時把原圖移到回收筒，可以還原 |

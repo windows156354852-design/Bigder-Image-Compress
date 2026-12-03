@@ -25,14 +25,14 @@ from typing import Optional
 from PIL import Image, ImageTk
 
 import compressor as C
+import theme as TH
 
 ORIGINAL = C.Choice("orig", "原圖", "完全沒有壓縮", "檔案最大", "當作比較基準", 0)
 SIDE_FORMATS: list[C.Choice] = [ORIGINAL] + [c for c in C.FORMAT_CHOICES if c.key != "keep"]
 SIZE_FIXED = [(c, v) for c, v in C.SIZE_CHOICES if c.key not in C.SIZE_INPUT_KEYS]
 SIZE_MAP = {c.label: v for c, v in SIZE_FIXED}
 
-GREEN, ORANGE, GRAY = "#1b7f3b", "#b45309", "#555555"
-BG = "#2b2b2b"
+GREEN, ORANGE, GRAY = (TH.role_colors("dark")[k] for k in ("GREEN", "ORANGE", "GRAY"))   # 由主程式依主題更新
 DEBOUNCE_MS = 350
 
 
@@ -74,7 +74,7 @@ class SidePanel(ttk.Frame):
     """畫面下方的設定面板（橫向排列，不擋住圖片）。"""
 
     def __init__(self, parent, view: "SquooshView", side: str, default_fmt: str, default_q: int) -> None:
-        super().__init__(parent, padding=(8, 6))
+        super().__init__(parent, padding=(12, 8), style="Panel.TFrame")
         self.view, self.side = view, side
         self.columnconfigure(1, weight=1)
         self.columnconfigure(3, weight=1)
@@ -97,7 +97,7 @@ class SidePanel(ttk.Frame):
         self.q = tk.IntVar(value=default_q)
         self.q_scale = ttk.Scale(qrow, from_=1, to=100, variable=self.q, command=lambda _v: self._changed())
         self.q_scale.pack(side="left", fill="x", expand=True, padx=(4, 6))
-        self.q_label = ttk.Label(qrow, text=str(default_q), width=3)
+        self.q_label = ttk.Label(qrow, text=str(default_q))
         self.q_label.pack(side="left")
 
         self.pros = ttk.Label(self, text="", foreground=GREEN)
@@ -146,15 +146,21 @@ class SidePanel(ttk.Frame):
         self.pros.config(text=f"優勢：{ch.pros}")
         self.cons.config(text=f"劣勢：{ch.cons}")
         lossy = ch.key in C.LOSSY
-        self.q_scale.state(["!disabled"] if lossy else ["disabled"])
-        self.q_label.config(text=str(q) if lossy else "—")
+        # 不需要品質的格式（原圖、PNG）：收起滑桿，不用「停用」狀態（停用的圖片滑桿畫起來不好看）
+        if lossy:
+            if not self.q_scale.winfo_manager():
+                self.q_scale.pack(side="left", fill="x", expand=True, padx=(4, 6), before=self.q_label)
+            self.q_label.config(text=str(q), foreground="")
+        else:
+            self.q_scale.pack_forget()
+            self.q_label.config(text="此格式不適用", foreground=GRAY)
         self.size.state(["!disabled"] if ch.key != "orig" else ["disabled"])
 
     def _changed(self, now: bool = False) -> None:
         self._refresh_static()
         self.view.request_encode(self.side, delay=0 if now else DEBOUNCE_MS)
 
-    def show_result(self, text: str, color: str = "black") -> None:
+    def show_result(self, text: str, color: str = "") -> None:
         self.result.config(text=text, foreground=color)
 
 
@@ -206,13 +212,22 @@ class SquooshView(ttk.Frame):
         for col, (side, fmt) in enumerate((("L", "orig"), ("R", "webp"))):
             box = ttk.Frame(body)
             box.grid(row=0, column=col, sticky="nsew", padx=3)
-            cv = tk.Canvas(box, bg=BG, highlightthickness=0, cursor="fleur")
+            cv = tk.Canvas(box, bg=TH.palette()["canvas"], highlightthickness=0, cursor="fleur")
             cv.pack(fill="both", expand=True)
             panel = SidePanel(box, self, side, fmt, 75)
-            panel.pack(fill="x")
+            panel.pack(fill="x", pady=(6, 0))
             self.canvases[side], self.panels[side] = cv, panel
             self._bind_canvas(cv, side)
         self.after(80, self._poll)
+        self.redraw()
+
+    def on_theme(self, _name: str) -> None:
+        bg = TH.palette()["canvas"]
+        for cv in self.canvases.values():
+            cv.configure(bg=bg)
+        for side, panel in self.panels.items():
+            col = panel.result.cget("foreground")
+            panel.show_result(panel.result.cget("text"), col)
         self.redraw()
 
     def _bind_canvas(self, cv: tk.Canvas, side: str) -> None:
@@ -452,11 +467,11 @@ class SquooshView(ttk.Frame):
             W, H = max(cv.winfo_width(), 10), max(cv.winfo_height(), 10)
             if self.orig is None:
                 if side == "L":
-                    cv.create_text(W / 2, H / 2, fill="#dddddd", font=(self.font[0], 14),
+                    cv.create_text(W / 2, H / 2, fill=TH.palette()["muted"], font=(self.font[0], 14),
                                    text="把一張圖片拖到這裡\n或按「開啟圖片」", justify="center")
                 continue
             st = self.sides[side]
-            frame = Image.new("RGBA", (W, H), (43, 43, 43, 255))
+            frame = Image.new("RGBA", (W, H), TH._rgba(TH.palette()["canvas"]))
             # 圖片範圍內鋪棋盤格，透明的地方才看得出來
             x0, y0 = max(0, int(-self.ox * self.zoom)), max(0, int(-self.oy * self.zoom))
             x1 = min(W, int((self.orig_w - self.ox) * self.zoom))
@@ -472,10 +487,11 @@ class SquooshView(ttk.Frame):
             caption = ("◀ 左　" if side == "L" else "右 ▶　") + (st.caption or "")
             if st.image is None:
                 caption += "（計算中…）"
-            t = cv.create_text(10, 10, anchor="nw", text=caption, fill="white", font=self.font_b)
+            pal = TH.palette()
+            t = cv.create_text(14, 12, anchor="nw", text=caption, fill=pal["text"], font=self.font_b)
             bx = cv.bbox(t)
-            r = cv.create_rectangle(bx[0] - 6, bx[1] - 4, bx[2] + 6, bx[3] + 4, fill="#000000",
-                                    outline="", stipple="gray50")
+            r = cv.create_rectangle(bx[0] - 8, bx[1] - 4, bx[2] + 8, bx[3] + 4, fill=pal["panel"],
+                                    outline=pal["border"])
             cv.tag_lower(r, t)
         self.zoom_label.config(text=f"{self.zoom * 100:.0f}%" if self.orig is not None else "")
         self._draw_crosshair()

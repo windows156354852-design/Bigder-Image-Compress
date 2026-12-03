@@ -22,6 +22,8 @@ from tkinter import colorchooser, filedialog, messagebox, ttk
 from PIL import Image, ImageOps, ImageTk
 
 import compressor as C
+import squoosh_view
+import theme as TH
 from squoosh_view import SquooshView
 from version import APP_NAME, VERSION
 
@@ -40,12 +42,21 @@ if sys.platform == "win32":  # 高解析度螢幕不模糊
     except Exception:
         pass
 
-FONT = ("Microsoft JhengHei UI", 10) if sys.platform == "win32" else ("TkDefaultFont", 10)
-FONT_B = (FONT[0], 10, "bold")
-GREEN, ORANGE, BLUE, GRAY, RED = "#1b7f3b", "#b45309", "#1d4ed8", "#555555", "#b91c1c"
+FONT = (TH.FONT_FAMILY, 10)
+FONT_B = (TH.FONT_FAMILY, 10, "bold")
+# 文字顏色：實際值依主題而定（切換主題時由 _sync_colors 更新）
+GREEN, ORANGE, BLUE, GRAY, RED = (TH.role_colors("dark")[k] for k in ("GREEN", "ORANGE", "BLUE", "GRAY", "RED"))
 
 
-def make_thumbnail(path: str, box: int) -> "Image.Image | None":
+def _sync_colors() -> None:
+    """把 GREEN／ORANGE… 換成目前主題的顏色（之後新設定的文字顏色就會是新主題的）。"""
+    global GREEN, ORANGE, BLUE, GRAY, RED
+    rc = TH.role_colors()
+    GREEN, ORANGE, BLUE, GRAY, RED = rc["GREEN"], rc["ORANGE"], rc["BLUE"], rc["GRAY"], rc["RED"]
+    squoosh_view.GREEN, squoosh_view.ORANGE, squoosh_view.GRAY = rc["GREEN"], rc["ORANGE"], rc["GRAY"]
+
+
+def make_thumbnail(path: str, box: int, bg: tuple = (40, 46, 54)) -> "Image.Image | None":
     """產生預覽縮圖：自動轉正，透明的地方鋪棋盤格。大張 JPG 用 draft 快速解碼。"""
     try:
         with Image.open(path) as im:
@@ -58,15 +69,15 @@ def make_thumbnail(path: str, box: int) -> "Image.Image | None":
             img = C._to_8bit(img)
         img = img.convert("RGBA")
         img.thumbnail((box, box), Image.Resampling.LANCZOS)
-        bg = Image.new("RGBA", (box, box), (233, 236, 241, 255))
+        canvas = Image.new("RGBA", (box, box), (*bg[:3], 255))
         board = Image.new("RGBA", img.size, (255, 255, 255, 255))
         for x in range(0, img.width, 10):
             for y in range(0, img.height, 10):
                 if (x // 10 + y // 10) % 2:
                     board.paste((220, 220, 220, 255), (x, y, x + 10, y + 10))
         board.alpha_composite(img)
-        bg.paste(board, ((box - img.width) // 2, (box - img.height) // 2))
-        return bg.convert("RGB")
+        canvas.paste(board, ((box - img.width) // 2, (box - img.height) // 2))
+        return canvas.convert("RGB")
     except Exception:
         return None
 
@@ -88,9 +99,9 @@ class App:
         self.root.geometry("1340x820")
         self.root.minsize(900, 520)
         self.root.option_add("*Font", FONT)
-        style = ttk.Style(self.root)
-        style.configure("Treeview", rowheight=26)
-        style.configure("Big.TButton", padding=(14, 6))
+        self.theme = TH.ThemeManager(self.root)
+        self.theme.apply("dark")                 # 預設深色模式
+        _sync_colors()
 
         self.q: queue.Queue = queue.Queue()
         self.cancel = threading.Event()
@@ -110,16 +121,19 @@ class App:
         self._thumb_gen = 0
         self._drag_sel: tuple | None = None    # 框選中的狀態
 
-        # 頁簽：第一頁批次壓縮（主畫面），第二頁單張細部比較
-        style.configure("TNotebook.Tab", padding=(16, 6))
+        # 頁簽：第一頁批次壓縮（主畫面），第二頁單張細部比較；右上角是深色／淺色切換
         self.tabs = ttk.Notebook(self.root)
-        self.tabs.pack(fill="both", expand=True, padx=6, pady=(6, 0))
+        self.tabs.pack(fill="both", expand=True, padx=10, pady=(6, 0))
         self.batch_frame = ttk.Frame(self.tabs)
         self.single = SquooshView(self.tabs, FONT, FONT_B)
         self.tabs.add(self.batch_frame, text="批次壓縮")
         self.tabs.add(self.single, text="單張細部比較")
         self._build()
         self._show_info(self.fmt_combo)
+        self.theme_toggle = TH.ThemeToggle(self.root, self.theme)
+        self.theme_toggle.place(relx=1.0, x=-18, y=12, anchor="ne")
+        self.theme.listeners.append(self._on_theme)
+        self.theme.apply("dark")                 # 再套一次：讓卡片裡的元件換成卡片底色
         self.root.after(100, self._poll)
 
     # ------------------------------------------------------------------ 介面
@@ -201,7 +215,8 @@ class App:
         pv_outer.pack(side="right", fill="y", padx=(8, 0))
         toggle_bar = ttk.Frame(pv_outer, width=26)
         toggle_bar.pack(side="left", fill="y")
-        self.preview_toggle = ttk.Button(toggle_bar, text="▶", width=2, command=self._toggle_preview)
+        self.preview_toggle = ttk.Button(toggle_bar, text="▶", width=2, style="Small.TButton",
+                                         command=self._toggle_preview)
         self.preview_toggle.pack(side="top", pady=(8, 0))
         self.preview_vlabel = ttk.Label(toggle_bar, text="預\n覽", foreground=GRAY, justify="center")
         pv = ttk.LabelFrame(pv_outer, text=" 預覽 ", padding=8, width=290)
@@ -212,7 +227,7 @@ class App:
         self._preview_auto = False          # True＝因為視窗太窄自動收起
         self._preview_user_closed = False   # True＝使用者自己按箭頭收起
         self.root.bind("<Configure>", self._on_window_resize, add="+")
-        self.preview_img = tk.Label(pv, bg="#e9ecf1", bd=0)
+        self.preview_img = tk.Label(pv, bg=TH.palette()["panel"], bd=0)
         self.preview_img.pack(fill="x")
         self.preview_name = ttk.Label(pv, text="", font=FONT_B, wraplength=260, justify="center")
         self.preview_name.pack(pady=(8, 0))
@@ -266,8 +281,11 @@ class App:
             self.tree.drop_target_register(DND_FILES)
             self.tree.dnd_bind("<<Drop>>", self._on_drop)
         # 清單空白時的提示
-        self.empty_hint = ttk.Label(self.tree, foreground=GRAY, justify="center", background="white",
-                                    text="把圖片或資料夾拖進視窗\n或按「選擇圖片」「選擇資料夾」\n也可以按 Ctrl+V 貼上截圖")
+        self.empty_hint = TH.DropHint(self.tree, self.theme, [
+            "把圖片或資料夾拖到這裡", "或按「選擇圖片」「選擇資料夾」", "也可以按 Ctrl+V 貼上截圖"])
+        if DND_OK:
+            self.empty_hint.drop_target_register(DND_FILES)
+            self.empty_hint.dnd_bind("<<Drop>>", self._on_drop)
         self._update_empty_hint()
         self.root.bind("<Control-v>", self._on_paste)
         self.root.bind("<Control-V>", self._on_paste)
@@ -275,7 +293,7 @@ class App:
         # 底部：進度與動作
         bottom = self._bottom
         self.progress = ttk.Progressbar(bottom, mode="determinate")
-        self.progress.pack(fill="x")
+        self.progress.pack(fill="x", pady=(2, 0))
         row = ttk.Frame(bottom)
         row.pack(fill="x", pady=(6, 0))
         self.status = ttk.Label(row, text="準備就緒", foreground=GRAY)
@@ -288,9 +306,9 @@ class App:
         self.compare_btn.pack(side="right", padx=6)
         self.cancel_btn = ttk.Button(row, text="取消", command=self._cancel, state="disabled")
         self.cancel_btn.pack(side="right")
-        self.start_btn = ttk.Button(row, text="開始壓縮", style="Big.TButton", command=self._start)
+        self.start_btn = ttk.Button(row, text="開始壓縮", style="Accent.TButton", command=self._start)
         self.start_btn.pack(side="right", padx=6)
-        self.test_btn = ttk.Button(row, text="測試大小", style="Big.TButton", command=self._test_size)
+        self.test_btn = ttk.Button(row, text="測試大小", command=self._test_size)
         self.test_btn.pack(side="right")
 
     def _combo(self, parent, label: str, choices: list[C.Choice], default: str) -> ttk.Combobox:
@@ -498,7 +516,7 @@ class App:
         self.preview_info.config(text="載入中…")
 
         def work():
-            thumb = make_thumbnail(path, 270)
+            thumb = make_thumbnail(path, 270, TH._rgba(TH.palette()["placeholder"])[:3])
             self.q.put(("thumb", gen, path, thumb))
 
         threading.Thread(target=work, daemon=True).start()
@@ -515,7 +533,7 @@ class App:
 
     def _set_preview_image(self, thumb) -> None:
         # 沒有圖時放一張空白底圖，標籤大小才會固定是 270×270 像素
-        img = thumb if thumb is not None else Image.new("RGB", (270, 270), (233, 236, 241))
+        img = thumb if thumb is not None else Image.new("RGB", (270, 270), TH._rgba(TH.palette()["placeholder"])[:3])
         self._preview_photo = ImageTk.PhotoImage(img)
         self.preview_img.config(image=self._preview_photo)
 
@@ -533,6 +551,18 @@ class App:
                 and not self._preview_user_closed:
             self._preview_auto = False
             self._set_preview_open(True)
+
+    def _on_theme(self, name: str) -> None:
+        """切換主題後：更新清單標籤顏色、預覽底色、縮圖快取、單張比較畫面。"""
+        _sync_colors()
+        p = TH.palette()
+        for tag, col in (("ok", GREEN), ("warn", ORANGE), ("err", RED), ("est", BLUE), ("stale", GRAY)):
+            self.tree.tag_configure(tag, foreground=col)
+        self.preview_img.configure(bg=p["panel"])
+        self._thumbs.clear()                     # 縮圖的底色跟著主題，重新產生
+        self._on_tree_select()
+        self.single.on_theme(name)
+        self.bg_swatch.configure(highlightbackground=p["border"])
 
     def _toggle_preview(self) -> None:
         """三角箭頭：▶ 收起預覽（清單變寬），◀ 展開預覽。"""
@@ -794,6 +824,9 @@ class App:
         y = self.root.winfo_rooty() + (self.root.winfo_height() - dlg.winfo_height()) // 3
         dlg.geometry(f"+{max(x, 0)}+{max(y, 0)}")
         self._overwrite_dialog = dlg
+        dlg.configure(background=TH.palette()["bg"])
+        self.theme.retheme(dlg)
+        ok_btn.configure(style="Accent.TButton")
         dlg.grab_set()
         self.root.wait_window(dlg)
         return result["ok"]
@@ -828,7 +861,7 @@ class App:
         if self.items:
             self.empty_hint.place_forget()
         else:
-            self.empty_hint.place(relx=0.5, rely=0.45, anchor="center")
+            self.empty_hint.place(relx=0.5, rely=0.53, anchor="center", relwidth=0.86, relheight=0.74)
 
     # ------------------------------------------------------------------ Ctrl+V 貼上
     def _on_paste(self, _e=None):
@@ -1303,6 +1336,8 @@ class CompareWindow:
         ttk.Label(row, text="綠色＝檔案最小。數字只在記憶體裡試算，按「儲存」才會寫檔。",
                   foreground=GRAY).pack(side="left")
 
+        app.theme.retheme(self.win)
+        self.win.configure(background=TH.palette()["bg"])
         threading.Thread(target=self._run, args=(allow_large,), daemon=True).start()
         self.win.after(100, self._poll)
 

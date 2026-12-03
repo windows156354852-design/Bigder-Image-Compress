@@ -14,8 +14,11 @@ import queue
 import sys
 import threading
 import tkinter as tk
+from collections import OrderedDict
 from pathlib import Path
 from tkinter import colorchooser, filedialog, messagebox, ttk
+
+from PIL import Image, ImageOps, ImageTk
 
 import compressor as C
 from squoosh_view import SquooshView
@@ -41,6 +44,32 @@ FONT_B = (FONT[0], 10, "bold")
 GREEN, ORANGE, BLUE, GRAY, RED = "#1b7f3b", "#b45309", "#1d4ed8", "#555555", "#b91c1c"
 
 
+def make_thumbnail(path: str, box: int) -> "Image.Image | None":
+    """產生預覽縮圖：自動轉正，透明的地方鋪棋盤格。大張 JPG 用 draft 快速解碼。"""
+    try:
+        with Image.open(path) as im:
+            if im.format == "JPEG":
+                im.draft("RGB", (box * 2, box * 2))
+            im.load()
+            img = ImageOps.exif_transpose(im)
+            img = img.copy() if img is im else img
+        if img.mode.startswith("I") or img.mode == "F":
+            img = C._to_8bit(img)
+        img = img.convert("RGBA")
+        img.thumbnail((box, box), Image.Resampling.LANCZOS)
+        bg = Image.new("RGBA", (box, box), (233, 236, 241, 255))
+        board = Image.new("RGBA", img.size, (255, 255, 255, 255))
+        for x in range(0, img.width, 10):
+            for y in range(0, img.height, 10):
+                if (x // 10 + y // 10) % 2:
+                    board.paste((220, 220, 220, 255), (x, y, x + 10, y + 10))
+        board.alpha_composite(img)
+        bg.paste(board, ((box - img.width) // 2, (box - img.height) // 2))
+        return bg.convert("RGB")
+    except Exception:
+        return None
+
+
 def stars(n: int) -> str:
     return "●" * n + "○" * (5 - n) if n else "—"
 
@@ -49,8 +78,8 @@ class App:
     def __init__(self) -> None:
         self.root = TkinterDnD.Tk() if DND_OK else tk.Tk()
         self.root.title(f"{APP_NAME} v{VERSION}  —  Bigder 製作")
-        self.root.geometry("1200x800")
-        self.root.minsize(1000, 680)
+        self.root.geometry("1340x820")
+        self.root.minsize(1120, 680)
         self.root.option_add("*Font", FONT)
         style = ttk.Style(self.root)
         style.configure("Treeview", rowheight=26)
@@ -68,6 +97,9 @@ class App:
         self.est_bytes = 0                   # 暫存資料總量，超過上限就只記大小
         self.EST_CACHE_LIMIT = 300 * 1024 * 1024
         self.run_mode = "compress"
+        self._thumbs: "OrderedDict[str, Image.Image]" = OrderedDict()   # 預覽縮圖快取
+        self._thumb_gen = 0
+        self._drag_sel: tuple | None = None    # 框選中的狀態
 
         # 頁簽：第一頁批次壓縮（主畫面），第二頁單張細部比較
         style.configure("TNotebook.Tab", padding=(16, 6))
@@ -123,7 +155,7 @@ class App:
         self._on_quality()
 
         bgrow = ttk.Frame(left)
-        bgrow.pack(fill="x", pady=(8, 0))
+        self.bg_row = bgrow
         ttk.Label(bgrow, text="透明轉 JPG 背景色").pack(side="left")
         self.bg_swatch = tk.Label(bgrow, text="   ", bg="#ffffff", relief="solid", bd=1, cursor="hand2")
         self.bg_swatch.pack(side="left", padx=6)
@@ -132,6 +164,8 @@ class App:
         # 說明區：顯示目前選項的優缺點
         info = ttk.LabelFrame(left, text=" 選項說明 ", padding=8)
         info.pack(fill="x", pady=(12, 0))
+        self.info_frame = info
+        self._update_bg_visibility()
         self.info_title = ttk.Label(info, text="", font=FONT_B, wraplength=300)
         self.info_title.pack(anchor="w")
         self.info_pros = ttk.Label(info, text="", foreground=GREEN, wraplength=300, justify="left")
@@ -143,7 +177,22 @@ class App:
         self.info_compat = ttk.Label(info, text="", wraplength=300)
         self.info_compat.pack(anchor="w", pady=(4, 0))
 
-        # 右：拖放區 + 清單
+        # 最右：預覽
+        pv = ttk.LabelFrame(top, text=" 預覽 ", padding=8, width=290)
+        pv.pack(side="right", fill="y", padx=(10, 0))
+        pv.pack_propagate(False)
+        self.preview_img = tk.Label(pv, bg="#e9ecf1", bd=0)
+        self.preview_img.pack(fill="x")
+        self.preview_name = ttk.Label(pv, text="", font=FONT_B, wraplength=260, justify="center")
+        self.preview_name.pack(pady=(8, 0))
+        self.preview_info = ttk.Label(pv, text="", foreground=GRAY, wraplength=260, justify="center")
+        self.preview_info.pack()
+        self.preview_count = ttk.Label(pv, text="", foreground=BLUE, wraplength=260, justify="center")
+        self.preview_count.pack(pady=(6, 0))
+        self._preview_photo = None
+        self._show_preview(None, 0)
+
+        # 中：拖放區 + 清單
         right = ttk.Frame(top, padding=(10, 0, 0, 0))
         right.pack(side="left", fill="both", expand=True)
 
@@ -162,17 +211,19 @@ class App:
 
         btns = ttk.Frame(right)
         btns.pack(fill="x", pady=6)
+        ttk.Button(btns, text="清除清單", command=self._clear).pack(side="right")   # 先放，保證一定在最右邊
         ttk.Button(btns, text="選擇圖片", command=self._pick_files).pack(side="left")
         ttk.Button(btns, text="選擇資料夾", command=self._pick_folder).pack(side="left", padx=6)
-        ttk.Button(btns, text="清除清單", command=self._clear).pack(side="left")
+        ttk.Button(btns, text="刪除", command=self._remove_selected).pack(side="left")
+        ttk.Label(btns, text="可拖曳框選、Ctrl 多選", foreground=GRAY).pack(side="left", padx=8)
 
         cols = ("name", "before", "after", "saved", "status")
-        self.tree = ttk.Treeview(right, columns=cols, show="headings", selectmode="browse")
-        for col, text, w, anchor in [("name", "檔名", 240, "w"), ("before", "原始", 80, "e"),
-                                     ("after", "壓縮後", 90, "e"), ("saved", "節省", 66, "e"),
-                                     ("status", "狀態／說明", 320, "w")]:
+        self.tree = ttk.Treeview(right, columns=cols, show="headings", selectmode="extended")
+        for col, text, w, anchor in [("name", "檔名", 210, "w"), ("before", "原始", 72, "e"),
+                                     ("after", "壓縮後", 82, "e"), ("saved", "節省", 56, "e"),
+                                     ("status", "狀態／說明", 180, "w")]:
             self.tree.heading(col, text=text)
-            self.tree.column(col, width=w, anchor=anchor, stretch=(col in ("name", "status")))
+            self.tree.column(col, width=w, minwidth=40, anchor=anchor, stretch=(col in ("name", "status")))
         self.tree.tag_configure("ok", foreground=GREEN)
         self.tree.tag_configure("warn", foreground=ORANGE)
         self.tree.tag_configure("err", foreground=RED)
@@ -180,10 +231,14 @@ class App:
         self.tree.tag_configure("stale", foreground=GRAY)
         sb = ttk.Scrollbar(right, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")          # 捲軸先放在右邊，不會被清單擠掉
         self.tree.pack(side="left", fill="both", expand=True)
-        sb.pack(side="left", fill="y")
         self.tree.bind("<Double-1>", lambda _e: self._open_in_single())
         self.tree.bind("<<TreeviewSelect>>", lambda _e: self._on_tree_select())
+        self.tree.bind("<ButtonPress-1>", self._drag_start, add="+")
+        self.tree.bind("<B1-Motion>", self._drag_move, add="+")
+        self.tree.bind("<ButtonRelease-1>", lambda _e: setattr(self, "_drag_sel", None), add="+")
+        self.tree.bind("<Delete>", lambda _e: self._remove_selected())
 
         # 底部：進度與動作
         bottom = ttk.Frame(self.batch_frame, padding=(10, 0, 10, 10))
@@ -223,6 +278,8 @@ class App:
         self._on_quality()
         if cb is self.size_combo:
             self._show_size_inputs()
+        if cb is self.fmt_combo:
+            self._update_bg_visibility()
         self._invalidate_estimates()
         ch = self._choice(cb)
         if cb is self.fmt_combo and ch.key in ("avif",):
@@ -267,9 +324,17 @@ class App:
     def _in_single(self) -> bool:
         return self.tabs.select() == str(self.single)
 
-    def _open_in_single(self) -> None:
+    def _current_path(self) -> str | None:
+        """目前圖片＝最後點選的那張（多選時也一樣）；沒有的話用選取中的第一張。"""
+        if not hasattr(self, "tree"):
+            return None
         sel = self.tree.selection()
-        path = next((p for p, iid in self.items.items() if sel and iid == sel[0]), None)
+        focus = self.tree.focus()
+        iid = focus if focus in sel else (sel[0] if sel else None)
+        return next((p for p, i in self.items.items() if i == iid), None) if iid else None
+
+    def _open_in_single(self) -> None:
+        path = self._current_path()
         if path:
             self.tabs.select(self.single)
             self.single.load(path)
@@ -312,10 +377,114 @@ class App:
         self.status.config(text=f"加入 {added} 個檔案，共 {len(self.items)} 個", foreground=GRAY)
 
     def _on_tree_select(self) -> None:
-        sel = self.tree.selection()
-        path = next((p for p, iid in self.items.items() if sel and iid == sel[0]), None)
+        path = self._current_path()
         self._show_current(path)
         self._update_size_preview()
+        self._show_preview(path, len(self.tree.selection()))
+
+    # ------------------------------------------------------------------ 框選
+    def _drag_start(self, e) -> None:
+        if self.tree.identify_region(e.x, e.y) not in ("cell", "tree"):
+            self._drag_sel = None
+            return
+        row = self.tree.identify_row(e.y)
+        ctrl = bool(e.state & 0x0004)
+        keep = set(self.tree.selection()) if ctrl else set()
+        self._drag_sel = (row, keep) if row else None
+
+    def _drag_move(self, e) -> None:
+        if not self._drag_sel:
+            return
+        anchor, keep = self._drag_sel
+        h = self.tree.winfo_height()
+        if e.y < 20:                         # 拖到上下邊緣時自動捲動
+            self.tree.yview_scroll(-1, "units")
+        elif e.y > h - 5:
+            self.tree.yview_scroll(1, "units")
+        row = self.tree.identify_row(min(max(e.y, 25), h - 5))
+        if not row:
+            return
+        kids = self.tree.get_children()
+        i, j = sorted((kids.index(anchor), kids.index(row)))
+        self.tree.selection_set(list(keep | set(kids[i:j + 1])))
+        self.tree.focus(row)
+
+    def _remove_selected(self) -> None:
+        """從清單移除選取的圖片（只是不處理，原始檔案完全不會被刪除）。"""
+        if self._busy():
+            return
+        sel = list(self.tree.selection())
+        if not sel:
+            self.status.config(text="請先在清單選取要刪除的圖片", foreground=ORANGE)
+            return
+        kids = self.tree.get_children()
+        after = kids.index(sel[-1]) + 1
+        nxt = next((k for k in kids[after:] if k not in sel), None) or \
+            next((k for k in reversed(kids[:after]) if k not in sel), None)
+        by_iid = {iid: p for p, iid in self.items.items()}
+        for iid in sel:
+            p = by_iid.get(iid)
+            if p:
+                self.items.pop(p, None)
+                old = self.estimates.pop(p, None)
+                if old and old[1] is not None:
+                    self.est_bytes -= len(old[1].data)
+            self.tree.delete(iid)
+        if nxt:
+            self.tree.selection_set(nxt)
+            self.tree.focus(nxt)
+        else:
+            self._show_current(None)
+            self._show_preview(None, 0)
+        self.status.config(text=f"已從清單刪除 {len(sel)} 張（原始檔案不受影響），剩 {len(self.items)} 張",
+                           foreground=GRAY)
+
+    # ------------------------------------------------------------------ 預覽
+    def _show_preview(self, path: str | None, count: int) -> None:
+        self._thumb_gen += 1
+        gen = self._thumb_gen
+        self.preview_count.config(text=f"已選取 {count} 張" if count > 1 else "")
+        if not path:
+            self._set_preview_image(None)
+            self.preview_name.config(text="")
+            self.preview_info.config(text="在清單點選圖片，這裡會顯示預覽")
+            return
+        self.preview_name.config(text=Path(path).name)
+        self.preview_info.config(text="")
+        if path in self._thumbs:
+            self._thumbs.move_to_end(path)
+            self._set_preview_image(self._thumbs[path])
+            return
+        self.preview_info.config(text="載入中…")
+
+        def work():
+            thumb = make_thumbnail(path, 270)
+            self.q.put(("thumb", gen, path, thumb))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _msg_thumb(self, gen: int, path: str, thumb) -> None:
+        if thumb is not None:
+            self._thumbs[path] = thumb
+            while len(self._thumbs) > 60:
+                self._thumbs.popitem(last=False)
+        if gen != self._thumb_gen:
+            return
+        self._set_preview_image(thumb)
+        self.preview_info.config(text="" if thumb is not None else "無法預覽（檔案可能已損壞）")
+
+    def _set_preview_image(self, thumb) -> None:
+        # 沒有圖時放一張空白底圖，標籤大小才會固定是 270×270 像素
+        img = thumb if thumb is not None else Image.new("RGB", (270, 270), (233, 236, 241))
+        self._preview_photo = ImageTk.PhotoImage(img)
+        self.preview_img.config(image=self._preview_photo)
+
+    def _update_bg_visibility(self) -> None:
+        """「透明轉 JPG 背景色」只有輸出 JPG 時才需要。"""
+        if self._choice(self.fmt_combo).key == "jpg":
+            self.bg_row.pack(fill="x", pady=(8, 0), before=self.info_frame)
+        else:
+            self.bg_row.pack_forget()
 
     def _show_current(self, path: str | None) -> None:
         """在「目前圖片」區塊顯示選取圖片的名稱、大小、格式、尺寸。"""
@@ -339,6 +508,7 @@ class App:
         self.estimates.clear()
         self.est_bytes = 0
         self._show_current(None)
+        self._show_preview(None, 0)
         self.progress["value"] = 0
         self.status.config(text="清單已清除", foreground=GRAY)
 
@@ -410,7 +580,7 @@ class App:
         key = self._choice(self.size_combo).key
         for k, f in (("custom", self.custom_frame), ("percent", self.percent_frame), ("print", self.print_frame)):
             if k == key:
-                f.pack(fill="x", pady=(4, 0), before=self.size_preview)
+                f.pack(fill="x", pady=(4, 0))
             else:
                 f.pack_forget()
         self._update_size_preview()
@@ -452,13 +622,17 @@ class App:
             fields = self._size_fields()
         except ValueError as e:
             self.size_preview.config(text=f"⚠ {e}", foreground=RED)
+            self.size_preview.pack_forget()
+            self.size_preview.pack(anchor="w")    # 重新 pack，確保排在輸入欄下面
             return
-        sel = self.tree.selection() if hasattr(self, "tree") else ()
-        path = next((p for p, iid in self.items.items() if sel and iid == sel[0]), None)
+        path = self._current_path()
         opts = C.Options(**fields)
         if not opts.resizes():
             self.size_preview.config(text="")
+            self.size_preview.pack_forget()
             return
+        self.size_preview.pack_forget()
+        self.size_preview.pack(anchor="w")        # 重新 pack，確保排在輸入欄下面
         lines = []
         if opts.print_cm:
             w, h = opts.print_cm
@@ -680,10 +854,7 @@ class App:
     def _compare(self) -> None:
         if self._busy():
             return
-        sel = self.tree.selection()
-        path = None
-        if sel:
-            path = next((p for p, iid in self.items.items() if iid == sel[0]), None)
+        path = self._current_path()
         if not path and self.items:
             path = next(iter(self.items))
         if not path:

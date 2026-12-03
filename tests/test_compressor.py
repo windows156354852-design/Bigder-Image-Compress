@@ -1,0 +1,320 @@
+"""壓縮核心測試。測試圖片都在這裡用程式產生，不需要另外準備檔案。
+
+執行：python -m pytest tests -q
+"""
+
+import io
+import random
+import sys
+import threading
+from pathlib import Path
+
+import pytest
+from PIL import Image, ImageCms
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import compressor as C  # noqa: E402
+
+
+def noisy_rgb(w=800, h=600, seed=1):
+    """有細節的測試照片（純色圖壓縮太容易，測不出東西）。"""
+    rnd = random.Random(seed)
+    img = Image.radial_gradient("L").resize((w, h)).convert("RGB")
+    px = img.load()
+    for _ in range(w * h // 6):
+        x, y = rnd.randrange(w), rnd.randrange(h)
+        px[x, y] = (rnd.randrange(256), rnd.randrange(256), rnd.randrange(256))
+    return img
+
+
+@pytest.fixture
+def folder(tmp_path):
+    return tmp_path
+
+
+def save(img, path, **kw):
+    img.save(path, **kw)
+    return path
+
+
+# ---------- 基本壓縮 ----------
+
+@pytest.mark.parametrize("fmt,ext", [("jpg", ".jpg"), ("png", ".png"), ("webp", ".webp"), ("avif", ".avif")])
+def test_each_format(folder, fmt, ext):
+    src = save(noisy_rgb(), folder / "a.png")
+    r = C.compress_file(src, C.Options(fmt=fmt, quality=70))
+    assert r.ok, r.error
+    assert r.dst.suffix == ext
+    assert r.dst.parent.name == "compressed"
+    with Image.open(r.dst) as im:
+        assert im.size == (800, 600)
+
+
+def test_original_untouched(folder):
+    src = save(noisy_rgb(), folder / "a.jpg", quality=95)
+    before = src.read_bytes()
+    C.compress_file(src, C.Options(fmt="jpg", quality=50))
+    C.compress_file(src, C.Options(fmt="webp", quality=50))
+    assert src.read_bytes() == before
+
+
+def test_name_collision(folder):
+    src = save(noisy_rgb(), folder / "a.jpg", quality=95)
+    r1 = C.compress_file(src, C.Options(fmt="jpg", quality=50))
+    r2 = C.compress_file(src, C.Options(fmt="jpg", quality=50))
+    assert r1.dst.name == "a.jpg"
+    assert r2.dst.name == "a (1).jpg"
+
+
+def test_png_and_jpg_same_stem_do_not_overwrite(folder):
+    a = save(noisy_rgb(), folder / "x.png")
+    b = save(noisy_rgb(seed=2), folder / "x.jpg", quality=95)
+    r1 = C.compress_file(a, C.Options(fmt="jpg"))
+    r2 = C.compress_file(b, C.Options(fmt="jpg"))
+    assert r1.dst != r2.dst and r1.dst.exists() and r2.dst.exists()
+
+
+# ---------- 尺寸 ----------
+
+def test_resize_long_edge_and_no_upscale(folder):
+    src = save(noisy_rgb(4000, 3000), folder / "big.jpg", quality=90)
+    r = C.compress_file(src, C.Options(fmt="jpg", max_long_edge=1920))
+    with Image.open(r.dst) as im:
+        assert im.size == (1920, 1440)
+    small = save(noisy_rgb(400, 300), folder / "small.jpg", quality=90)
+    r = C.compress_file(small, C.Options(fmt="jpg", max_long_edge=1920))
+    with Image.open(r.dst) as im:
+        assert im.size == (400, 300)
+
+
+# ---------- 目標大小 ----------
+
+@pytest.mark.parametrize("fmt", ["jpg", "webp", "avif"])
+def test_target_size(folder, fmt):
+    src = save(noisy_rgb(1600, 1200), folder / "t.png")
+    r = C.compress_file(src, C.Options(fmt=fmt, quality=95, target_kb=400))
+    assert r.ok, r.error
+    assert r.after <= 400 * 1024
+    assert 5 <= r.quality_used <= 95
+
+
+def test_target_unreachable_warns(folder):
+    src = save(noisy_rgb(3000, 2000), folder / "t.png")
+    r = C.compress_file(src, C.Options(fmt="jpg", target_kb=5))
+    assert r.ok
+    assert any("最低" in n for n in r.notes)
+
+
+def test_png_target_note(folder):
+    src = save(noisy_rgb(), folder / "t.png")
+    r = C.compress_file(src, C.Options(fmt="png", target_kb=10))
+    assert any("無損" in n for n in r.notes)
+
+
+# ---------- 色彩模式 ----------
+
+def test_transparent_png_to_jpg_white_background(folder):
+    img = Image.new("RGBA", (100, 100), (255, 0, 0, 0))
+    src = save(img, folder / "t.png")
+    r = C.compress_file(src, C.Options(fmt="jpg", quality=95))
+    with Image.open(r.dst) as im:
+        r_, g, b = im.convert("RGB").getpixel((50, 50))
+        assert r_ > 240 and g > 240 and b > 240
+
+
+def test_transparent_kept_in_webp(folder):
+    img = Image.new("RGBA", (100, 100), (255, 0, 0, 0))
+    src = save(img, folder / "t.png")
+    r = C.compress_file(src, C.Options(fmt="webp"))
+    with Image.open(r.dst) as im:
+        assert im.mode == "RGBA"
+
+
+def test_palette_with_transparency(folder):
+    img = Image.new("P", (50, 50), 0)
+    img.putpalette([255, 0, 0, 0, 255, 0] + [0] * 762)
+    img.info["transparency"] = 0
+    src = save(img, folder / "p.png", transparency=0)
+    for fmt in ("jpg", "png", "webp", "avif"):
+        assert C.compress_file(src, C.Options(fmt=fmt)).ok
+
+
+def test_cmyk_jpg_stays_cmyk_for_jpg_and_converts_for_webp(folder):
+    src = save(noisy_rgb().convert("CMYK"), folder / "c.jpg", quality=95)
+    r = C.compress_file(src, C.Options(fmt="jpg"))
+    with Image.open(r.dst) as im:
+        assert im.mode == "CMYK"
+    r = C.compress_file(src, C.Options(fmt="webp"))
+    assert r.ok and any("CMYK" in n for n in r.notes)
+
+
+def test_16bit_grayscale(folder):
+    img = Image.linear_gradient("L").resize((256, 256)).convert("I").point(lambda v: v * 256)
+    img = img.convert("I;16")
+    src = save(img, folder / "g16.png")
+    r = C.compress_file(src, C.Options(fmt="jpg"))
+    assert r.ok, r.error
+    with Image.open(r.dst) as im:
+        lo, hi = im.convert("L").getextrema()
+        assert hi - lo > 200  # 沒有變成全白或全黑
+
+
+# ---------- 中繼資料 ----------
+
+def make_exif_jpg(path, orientation=6):
+    img = noisy_rgb(400, 200)
+    exif = Image.Exif()
+    exif[0x0112] = orientation
+    exif[0x010F] = "TestCam"
+    gps = {1: "N", 2: (25.0, 1.0, 0.0)}
+    exif[0x8825] = gps
+    img.save(path, exif=exif.tobytes(), quality=95)
+    return path
+
+
+def test_auto_rotate(folder):
+    src = make_exif_jpg(folder / "r.jpg", orientation=6)  # 需要轉 90 度
+    r = C.compress_file(src, C.Options(fmt="jpg"))
+    with Image.open(r.dst) as im:
+        assert im.size == (200, 400)
+
+
+def test_strip_exif_removes_gps(folder):
+    src = make_exif_jpg(folder / "e.jpg")
+    for fmt in ("jpg", "webp", "avif"):
+        r = C.compress_file(src, C.Options(fmt=fmt, strip_exif=True))
+        with Image.open(r.dst) as im:
+            assert len(im.getexif()) == 0, fmt
+
+
+def test_keep_exif_resets_orientation(folder):
+    src = make_exif_jpg(folder / "k.jpg", orientation=6)
+    r = C.compress_file(src, C.Options(fmt="jpg", strip_exif=False))
+    with Image.open(r.dst) as im:
+        ex = im.getexif()
+        assert ex.get(0x010F) == "TestCam"
+        assert ex.get(0x0112) == 1
+        assert im.size == (200, 400)
+
+
+def test_icc_profile_preserved(folder):
+    icc = ImageCms.ImageCmsProfile(ImageCms.createProfile("LAB")).tobytes()
+    src = save(noisy_rgb(), folder / "icc.jpg", icc_profile=icc, quality=95)
+    for fmt in ("jpg", "png", "webp", "avif"):
+        r = C.compress_file(src, C.Options(fmt=fmt))
+        with Image.open(r.dst) as im:
+            assert im.info.get("icc_profile") == icc, fmt
+
+
+def test_dpi_preserved(folder):
+    src = save(noisy_rgb(), folder / "d.jpg", dpi=(300, 300), quality=95)
+    r = C.compress_file(src, C.Options(fmt="jpg"))
+    with Image.open(r.dst) as im:
+        assert round(im.info["dpi"][0]) == 300
+
+
+# ---------- 錯誤處理 ----------
+
+def test_broken_file(folder):
+    bad = folder / "bad.jpg"
+    bad.write_bytes(b"\xff\xd8\xff not really a jpeg")
+    r = C.compress_file(bad, C.Options())
+    assert not r.ok and r.error
+
+
+def test_not_an_image(folder):
+    txt = folder / "note.txt"
+    txt.write_text("hi")
+    r = C.compress_file(txt, C.Options())
+    assert not r.ok and "不支援" in r.error
+
+
+def test_large_image_needs_confirm(folder, monkeypatch):
+    src = save(noisy_rgb(300, 300), folder / "l.png")
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 50_000)  # 模擬超大圖
+    r = C.compress_file(src, C.Options())
+    assert not r.ok and r.needs_large_confirm
+    r = C.compress_file(src, C.Options(), allow_large=True)
+    assert r.ok
+
+
+def test_cancel(folder):
+    src = save(noisy_rgb(), folder / "c.png")
+    ev = threading.Event()
+    ev.set()
+    with pytest.raises(C.Cancelled):
+        C.compress_file(src, C.Options(target_kb=50), cancel=ev)
+
+
+def test_keep_format_for_bmp(folder):
+    src = save(noisy_rgb(), folder / "b.bmp")
+    r = C.compress_file(src, C.Options(fmt="keep"))
+    assert r.ok and r.dst.suffix == ".jpg"
+
+
+def test_already_small_copies_original(folder):
+    src = save(noisy_rgb(), folder / "s.jpg", quality=30)
+    r = C.compress_file(src, C.Options(fmt="jpg", quality=95, strip_exif=False))
+    assert r.ok
+    assert r.dst.read_bytes() == src.read_bytes()
+
+
+# ---------- 收集檔案 / 比較 ----------
+
+def test_collect_skips_compressed(folder):
+    save(noisy_rgb(50, 50), folder / "a.jpg")
+    (folder / "sub").mkdir()
+    save(noisy_rgb(50, 50), folder / "sub" / "b.png")
+    (folder / "compressed").mkdir()
+    save(noisy_rgb(50, 50), folder / "compressed" / "old.jpg")
+    (folder / "readme.txt").write_text("x")
+    files = C.collect_files([folder])
+    names = sorted(p.name for p in files)
+    assert names == ["a.jpg", "b.png"]
+
+
+def test_compare(folder):
+    src = save(noisy_rgb(), folder / "cmp.jpg", quality=95)
+    before, rows = C.compare_formats(src, C.Options(quality=75))
+    assert before > 0
+    assert [r.fmt for r in rows] == ["jpg", "png", "webp", "avif"]
+    assert all(r.ok for r in rows)
+    p = C.save_compare_row(src, rows[2])
+    assert p.suffix == ".webp" and p.exists()
+
+
+@pytest.mark.skipif(not C.HEIC_SUPPORTED, reason="沒有安裝 pillow-heif")
+def test_heic_input(folder):
+    src = folder / "iphone.heic"
+    noisy_rgb(400, 300).save(src, format="HEIF", quality=90)
+    r = C.compress_file(src, C.Options(fmt="keep"))
+    assert r.ok, r.error
+    assert r.dst.suffix == ".jpg"
+
+
+# ---------- 測試大小（預估） ----------
+
+def test_estimate_writes_nothing_and_matches(folder):
+    src = save(noisy_rgb(), folder / "e.png")
+    opts = C.Options(fmt="webp", quality=70)
+    res, enc = C.estimate_file(src, opts)
+    assert res.ok and enc is not None and res.after > 0
+    assert not (folder / "compressed").exists()          # 預估不寫檔
+    real = C.compress_file(src, opts)
+    assert real.after == res.after                        # 預估和實際一樣
+
+
+def test_compress_with_cached_result(folder):
+    src = save(noisy_rgb(), folder / "c.png")
+    opts = C.Options(fmt="jpg", quality=60, target_kb=40)
+    res, enc = C.estimate_file(src, opts)
+    out = C.compress_file(src, opts, cached=enc)
+    assert out.ok and out.after == res.after
+    assert out.dst.read_bytes() == enc.data
+
+
+def test_estimate_errors(folder):
+    bad = folder / "bad.jpg"
+    bad.write_bytes(b"nope")
+    res, enc = C.estimate_file(bad, C.Options())
+    assert not res.ok and enc is None and res.error

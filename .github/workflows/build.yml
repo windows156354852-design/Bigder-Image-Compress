@@ -1,0 +1,85 @@
+# 自動打包 BigderImageCompress.exe（在 GitHub 的 Windows 電腦上執行，你的電腦不用裝 Python）
+# 觸發方式：
+#   1. 到 Actions → 打包 Windows exe → Run workflow（手動）
+#   2. 推送 v 開頭的 tag，例如 v1.03
+# 流程：安裝 Python → 跑測試（沒通過就停止）→ 打包 exe
+# 結果：exe 會上傳到「草稿」Release（只有你看得到），測試沒問題再按 Publish 公開
+name: 打包 Windows exe
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: 安裝套件
+        run: python -m pip install --upgrade pip -r requirements.txt
+
+      - name: 執行測試（沒通過就不打包）
+        run: python -m pytest tests -q
+
+      - name: 讀取版本號
+        id: ver
+        shell: pwsh
+        run: |
+          $v = "v" + (python -c "import version; print(version.VERSION)")
+          "version=$v" >> $env:GITHUB_OUTPUT
+          Write-Host "版本：$v"
+
+      - name: 打包
+        run: python -m PyInstaller --noconfirm --onefile --windowed --name BigderImageCompress --collect-all tkinterdnd2 --collect-all pillow_heif app.pyw
+
+      - name: 確認 exe
+        shell: pwsh
+        run: |
+          if (!(Test-Path dist\BigderImageCompress.exe)) { throw "打包失敗，找不到 dist\BigderImageCompress.exe" }
+          Get-Item dist\BigderImageCompress.exe | Select-Object Name, Length
+
+      - name: 上傳成 Actions 產物（備份）
+        uses: actions/upload-artifact@v4
+        with:
+          name: BigderImageCompress-${{ steps.ver.outputs.version }}
+          path: dist/BigderImageCompress.exe
+
+      - name: 放到草稿 Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VER: ${{ steps.ver.outputs.version }}
+        run: |
+          $notes = @"
+          ## Bigder 圖片壓縮 $env:VER
+
+          Windows 圖片壓縮工具：批次壓縮、測試大小、單張細部比較，完全離線。
+
+          ### 使用方式
+          下載 BigderImageCompress.exe，雙擊即可使用，**不需要安裝 Python**。
+
+          > 第一次開啟如果出現「Windows 已保護您的電腦」，點「其他資訊」→「仍要執行」。這是因為程式沒有付費的數位簽章，不是病毒；原始碼都公開在本 repo。
+
+          詳細說明請看 [README](https://github.com/$env:GITHUB_REPOSITORY#readme)。
+          "@
+          $notes | Out-File -Encoding utf8 notes.md
+          $exists = $true
+          gh release view $env:VER 2>$null
+          if ($LASTEXITCODE -ne 0) { $exists = $false }
+          if ($exists) {
+            gh release upload $env:VER dist\BigderImageCompress.exe --clobber
+          } else {
+            gh release create $env:VER dist\BigderImageCompress.exe --draft --target $env:GITHUB_SHA --title "Bigder 圖片壓縮 $env:VER" --notes-file notes.md
+          }
+          if ($LASTEXITCODE -ne 0) { throw "上傳 Release 失敗" }

@@ -1,0 +1,8 @@
+build/
+dist/
+*.spec
+*.exe
+__pycache__/
+.pytest_cache/
+CLAUDE-SECURITY-*/
+compressed/

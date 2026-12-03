@@ -655,11 +655,17 @@ class App:
         self.out_dir_combo.bind("<KeyRelease>", lambda _e: self._select_out_mode("path"))
         self.browse_btn = ttk.Button(outp, text="瀏覽", width=6, command=self._pick_out_dir)
         self.browse_btn.grid(row=0, column=2, padx=(6, 0))
-        self.same_radio = ttk.Radiobutton(outp, text="儲存至原資料夾", value="same", variable=self.out_mode,
+        same_row = ttk.Frame(outp)
+        same_row.grid(row=1, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        self.same_radio = ttk.Radiobutton(same_row, text="儲存至原資料夾", value="same", variable=self.out_mode,
                                           command=self._on_output_change)
-        self.same_radio.grid(row=1, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        self.same_radio.pack(side="left")
+        self.overwrite = tk.BooleanVar(value=False)
+        self.keep_dates = tk.BooleanVar(value=False)      # 功能已取消，固定不保留
+        ttk.Checkbutton(same_row, text="覆蓋原檔", variable=self.overwrite,
+                        command=self._on_output_change).pack(side="left", padx=(24, 0))
         self.out_hint = ttk.Label(outp, text="", foreground=GRAY, justify="left")
-        self.out_hint.grid(row=2, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        self.out_hint.grid(row=2, column=0, columnspan=3, sticky="w", pady=(4, 0))
         outp.bind("<Configure>", lambda e: self.out_hint.config(wraplength=max(e.width - 20, 150)))
 
         # ── 右：檔名變更與命名規則（最下面是覆蓋原檔、保留修改日期）──
@@ -699,18 +705,7 @@ class App:
         self.name_example = ttk.Label(namep, text="", foreground=BLUE, justify="left")
         self.name_example.grid(row=4, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
-        # 覆蓋原檔（勾選）＋保留修改日期
-        self.overwrite = tk.BooleanVar(value=False)
-        self.keep_dates = tk.BooleanVar(value=False)
-        ow = ttk.Frame(namep)
-        ow.grid(row=5, column=0, columnspan=3, sticky="w", pady=(6, 0))
-        ttk.Checkbutton(ow, text="覆蓋原檔", variable=self.overwrite, command=self._on_output_change).pack(side="left")
-        ttk.Checkbutton(ow, text="保留原檔修改日期", variable=self.keep_dates,
-                        command=self._on_output_change).pack(side="left", padx=(16, 0))
-        self.overwrite_warn = ttk.Label(namep, text="", foreground=RED, justify="left")
-        self.overwrite_warn.grid(row=6, column=0, columnspan=3, sticky="w")
-        namep.bind("<Configure>", lambda e: [w.config(wraplength=max(e.width - 20, 150))
-                                             for w in (self.name_example, self.overwrite_warn)])
+        namep.bind("<Configure>", lambda e: self.name_example.config(wraplength=max(e.width - 20, 150)))
         for v in (self.name_prefix, self.name_suffix, self.seq_start, self.out_dir):
             v.trace_add("write", lambda *_: self._on_output_change())
         self._on_output_change()
@@ -738,7 +733,7 @@ class App:
         self.out_dir_combo.config(values=self.dir_history)
 
     def _on_output_change(self) -> None:
-        if not hasattr(self, "overwrite_warn"):
+        if not hasattr(self, "name_example"):
             return
         overwrite = bool(self.overwrite.get())
         custom_name = bool(self.name_custom.get()) and not overwrite
@@ -755,18 +750,16 @@ class App:
         else:
             self._seq_row.grid_remove()
 
-        self.overwrite_warn.config(text="⚠覆蓋原檔：壓縮後的檔案會取代原圖。原圖會移到資源回收筒，"
-                                        "需要時可以從回收筒還原。" if overwrite else "")
         d = self.out_dir.get().strip() or C.OUTPUT_DIR_NAME
         if overwrite:
-            hint = "已勾選「覆蓋原檔」，不使用這裡的設定"
+            hint = "⚠覆蓋原檔：壓縮後的檔案會取代原圖。原圖會移到資源回收筒，需要時可以從回收筒還原。"
         elif self.out_mode.get() == "same":
             hint = "存在原圖旁邊；檔名相同時會自動加上 (1)、(2)，不會蓋掉原圖"
         elif Path(d).is_absolute():
             hint = f"全部存到 {d}（拖進資料夾時會保留子資料夾結構）"
         else:
             hint = f"存在每張圖所在資料夾裡的「{d}」資料夾"
-        self.out_hint.config(text=hint)
+        self.out_hint.config(text=hint, foreground=RED if overwrite else GRAY)
 
         # 範例
         try:
@@ -855,7 +848,7 @@ class App:
                 "name_custom": bool(self.name_custom.get()),
                 "name_prefix": self.name_prefix.get(), "name_suffix": self.name_suffix.get(),
                 "name_seq": self.SEQ_MODES[self.seq_combo.current()][0], "seq_start": start,
-                "keep_dates": bool(self.keep_dates.get())}
+                "keep_dates": False}
 
     def _update_empty_hint(self) -> None:
         if not hasattr(self, "empty_hint"):

@@ -90,11 +90,23 @@ class App:
         left = ttk.LabelFrame(top, text=" 壓縮設定 ", padding=10)
         left.pack(side="left", fill="y")
 
+        # 目前圖片：清單中選取的那一張
+        cur = ttk.LabelFrame(left, text=" 目前圖片 ", padding=(8, 4))
+        cur.pack(fill="x", pady=(0, 4))
+        self.cur_labels: dict[str, ttk.Label] = {}
+        for i, (key, title) in enumerate((("name", "名稱"), ("size", "大小"), ("fmt", "格式"), ("dim", "尺寸"))):
+            ttk.Label(cur, text=title, foreground=GRAY).grid(row=i, column=0, sticky="nw", padx=(0, 8))
+            lbl = ttk.Label(cur, text="—", wraplength=230, justify="left")
+            lbl.grid(row=i, column=1, sticky="w")
+            self.cur_labels[key] = lbl
+        self._show_current(None)
+
         self.choice_data: dict[ttk.Combobox, list[C.Choice]] = {}
         self.fmt_combo = self._combo(left, "輸出格式", [c for c in C.FORMAT_CHOICES], default="jpg")
         self.size_combo = self._combo(left, "尺寸", [c for c, _ in C.SIZE_CHOICES], default="orig")
+        self._build_size_inputs(left)
         self.target_combo = self._combo(left, "目標大小", [c for c, _ in C.TARGET_CHOICES], default="none")
-        self.exif_combo = self._combo(left, "拍攝資訊 (EXIF)", [c for c, _ in C.EXIF_CHOICES], default="strip")
+        self.exif_combo = self._combo(left, "照片隱私資訊（GPS 位置、拍攝日期）", [c for c, _ in C.EXIF_CHOICES], default="strip")
 
         ttk.Label(left, text="品質").pack(anchor="w", pady=(10, 0))
         qrow = ttk.Frame(left)
@@ -171,6 +183,7 @@ class App:
         self.tree.pack(side="left", fill="both", expand=True)
         sb.pack(side="left", fill="y")
         self.tree.bind("<Double-1>", lambda _e: self._open_in_single())
+        self.tree.bind("<<TreeviewSelect>>", lambda _e: self._on_tree_select())
 
         # 底部：進度與動作
         bottom = ttk.Frame(self.batch_frame, padding=(10, 0, 10, 10))
@@ -208,6 +221,8 @@ class App:
     def _on_select(self, cb: ttk.Combobox) -> None:
         self._show_info(cb)
         self._on_quality()
+        if cb is self.size_combo:
+            self._show_size_inputs()
         self._invalidate_estimates()
         ch = self._choice(cb)
         if cb is self.fmt_combo and ch.key in ("avif",):
@@ -290,7 +305,31 @@ class App:
             size = C.human_size(p.stat().st_size) if p.exists() else ""
             self.items[key] = self.tree.insert("", "end", values=(p.name, size, "", "", "等待中"))
             added += 1
+        if added and not self.tree.selection():      # 還沒選任何一張時，自動選第一張
+            first = self.tree.get_children()[0]
+            self.tree.selection_set(first)
+            self.tree.focus(first)
         self.status.config(text=f"加入 {added} 個檔案，共 {len(self.items)} 個", foreground=GRAY)
+
+    def _on_tree_select(self) -> None:
+        sel = self.tree.selection()
+        path = next((p for p, iid in self.items.items() if sel and iid == sel[0]), None)
+        self._show_current(path)
+        self._update_size_preview()
+
+    def _show_current(self, path: str | None) -> None:
+        """在「目前圖片」區塊顯示選取圖片的名稱、大小、格式、尺寸。"""
+        if path is None:
+            vals = {"name": "（在右邊清單點選一張圖片）", "size": "—", "fmt": "—", "dim": "—"}
+        else:
+            info = C.image_summary(path)
+            if info.error:
+                vals = {"name": info.name, "size": C.human_size(info.size), "fmt": info.error, "dim": "—"}
+            else:
+                vals = {"name": info.name, "size": C.human_size(info.size),
+                        "fmt": f"{info.fmt}　{info.color}", "dim": f"{info.width} × {info.height} 像素"}
+        for k, v in vals.items():
+            self.cur_labels[k].config(text=v, foreground=(RED if path and k == "fmt" and "無法" in v else ""))
 
     def _clear(self) -> None:
         if self._busy():
@@ -299,17 +338,143 @@ class App:
         self.items.clear()
         self.estimates.clear()
         self.est_bytes = 0
+        self._show_current(None)
         self.progress["value"] = 0
         self.status.config(text="清單已清除", foreground=GRAY)
 
     # ------------------------------------------------------------------ 壓縮
     def _options(self) -> C.Options:
-        size = dict((c.key, v) for c, v in C.SIZE_CHOICES)[self._choice(self.size_combo).key]
+        """收集目前的設定。尺寸輸入有誤時丟出 ValueError（訊息直接給使用者看）。"""
         target = dict((c.key, v) for c, v in C.TARGET_CHOICES)[self._choice(self.target_combo).key]
         strip = dict((c.key, v) for c, v in C.EXIF_CHOICES)[self._choice(self.exif_combo).key]
         return C.Options(fmt=self._choice(self.fmt_combo).key, quality=int(self.quality.get()),
-                         max_long_edge=size, target_kb=target, strip_exif=strip,
-                         background=self.background)
+                         target_kb=target, strip_exif=strip, background=self.background,
+                         **self._size_fields())
+
+    # ------------------------------------------------------------------ 尺寸
+    def _build_size_inputs(self, parent) -> None:
+        """自訂像素／百分比／列印尺寸的輸入欄（選到對應選項才出現）。"""
+        self.size_box = ttk.Frame(parent)
+        self.size_box.pack(fill="x")
+        vcmd = lambda *_: (self._update_size_preview(), self._invalidate_estimates())
+
+        self.custom_px = tk.StringVar(value="1500")
+        self.custom_frame = ttk.Frame(self.size_box)
+        ttk.Label(self.custom_frame, text="長邊").pack(side="left")
+        ttk.Entry(self.custom_frame, textvariable=self.custom_px, width=7).pack(side="left", padx=4)
+        ttk.Label(self.custom_frame, text="像素（較短的一邊會等比例縮小）").pack(side="left")
+
+        self.percent = tk.StringVar(value="50")
+        self.percent_frame = ttk.Frame(self.size_box)
+        ttk.Label(self.percent_frame, text="縮成原本的").pack(side="left")
+        ttk.Entry(self.percent_frame, textvariable=self.percent, width=5).pack(side="left", padx=4)
+        ttk.Label(self.percent_frame, text="%（寬和高一起縮）").pack(side="left")
+
+        self.print_w, self.print_h = tk.StringVar(value="10.2"), tk.StringVar(value="15.2")
+        self.print_dpi = tk.StringVar(value="300")
+        self.print_frame = ttk.Frame(self.size_box)
+        self.print_preset = ttk.Combobox(self.print_frame, state="readonly", width=30,
+                                         values=[n for n, _ in C.PRINT_PRESETS])
+        self.print_preset.current(0)
+        self.print_preset.pack(fill="x", pady=(2, 2))
+        self.print_preset.bind("<<ComboboxSelected>>", lambda _e: self._on_print_preset())
+        row = ttk.Frame(self.print_frame)
+        row.pack(fill="x")
+        ttk.Label(row, text="寬").pack(side="left")
+        ttk.Entry(row, textvariable=self.print_w, width=5).pack(side="left", padx=2)
+        ttk.Label(row, text="× 高").pack(side="left")
+        ttk.Entry(row, textvariable=self.print_h, width=5).pack(side="left", padx=2)
+        ttk.Label(row, text="cm").pack(side="left")
+        row2 = ttk.Frame(self.print_frame)
+        row2.pack(fill="x", pady=(2, 0))
+        ttk.Label(row2, text="解析度").pack(side="left")
+        ttk.Combobox(row2, textvariable=self.print_dpi, width=5,
+                     values=["150", "200", "300", "350", "600"]).pack(side="left", padx=4)
+        ttk.Label(row2, text="DPI（一般印刷 300）").pack(side="left")
+
+        self.size_preview = ttk.Label(self.size_box, text="", foreground=BLUE, wraplength=300, justify="left")
+        self.size_preview.pack(anchor="w")
+        for v in (self.custom_px, self.percent, self.print_w, self.print_h, self.print_dpi):
+            v.trace_add("write", vcmd)
+        self._show_size_inputs()
+
+    def _on_print_preset(self) -> None:
+        size = C.PRINT_PRESETS[self.print_preset.current()][1]
+        if size:
+            self._setting_preset = True
+            self.print_w.set(f"{size[0]:g}")
+            self.print_h.set(f"{size[1]:g}")
+            self._setting_preset = False
+
+    def _show_size_inputs(self) -> None:
+        key = self._choice(self.size_combo).key
+        for k, f in (("custom", self.custom_frame), ("percent", self.percent_frame), ("print", self.print_frame)):
+            if k == key:
+                f.pack(fill="x", pady=(4, 0), before=self.size_preview)
+            else:
+                f.pack_forget()
+        self._update_size_preview()
+
+    def _size_fields(self) -> dict:
+        key = self._choice(self.size_combo).key
+        fixed = dict((c.key, v) for c, v in C.SIZE_CHOICES)
+
+        def num(var: tk.StringVar, name: str, lo: float, hi: float) -> float:
+            try:
+                v = float(var.get().strip())
+            except ValueError:
+                raise ValueError(f"{name}請輸入數字")
+            if not lo <= v <= hi:
+                raise ValueError(f"{name}要在 {lo:g}～{hi:g} 之間")
+            return v
+
+        if key == "custom":
+            return {"max_long_edge": int(num(self.custom_px, "自訂長邊", 16, 20000))}
+        if key == "percent":
+            return {"scale_percent": num(self.percent, "百分比", 1, 100)}
+        if key == "print":
+            w = num(self.print_w, "列印寬度", 0.5, 300)
+            h = num(self.print_h, "列印高度", 0.5, 300)
+            dpi = int(num(self.print_dpi, "DPI", 72, 1200))
+            return {"print_cm": (w, h), "print_dpi": dpi}
+        return {"max_long_edge": fixed.get(key)}
+
+    def _update_size_preview(self) -> None:
+        """即時試算：目前選取的圖片縮放後會變成多大。"""
+        if not hasattr(self, "size_preview"):
+            return
+        if not getattr(self, "_setting_preset", False) and self._choice(self.size_combo).key == "print":
+            cur = (self.print_w.get(), self.print_h.get())
+            match = next((i for i, (_, sz) in enumerate(C.PRINT_PRESETS)
+                          if sz and (f"{sz[0]:g}", f"{sz[1]:g}") == cur), len(C.PRINT_PRESETS) - 1)
+            self.print_preset.current(match)
+        try:
+            fields = self._size_fields()
+        except ValueError as e:
+            self.size_preview.config(text=f"⚠ {e}", foreground=RED)
+            return
+        sel = self.tree.selection() if hasattr(self, "tree") else ()
+        path = next((p for p, iid in self.items.items() if sel and iid == sel[0]), None)
+        opts = C.Options(**fields)
+        if not opts.resizes():
+            self.size_preview.config(text="")
+            return
+        lines = []
+        if opts.print_cm:
+            w, h = opts.print_cm
+            lines.append(f"最大 {round(w / 2.54 * opts.print_dpi)}×{round(h / 2.54 * opts.print_dpi)}像素"
+                         f"（自動配合圖片直式／橫式）")
+        if path:
+            info = C.image_summary(path)
+            if not info.error:
+                new, notes = C.target_size(info.width, info.height, opts)
+                if new:
+                    lines.append(f"目前圖片：{info.width} × {info.height} → {new[0]} × {new[1]} 像素")
+                else:
+                    lines.append(f"目前圖片：{info.width} × {info.height}，已經夠小，不會放大")
+                lines.extend(notes)
+        color = ORANGE if any("不足" in l for l in lines) else BLUE
+        self.size_preview.config(text="\n".join(lines), foreground=color)
 
     def _busy(self, quiet: bool = False) -> bool:
         if self.worker and self.worker.is_alive():
@@ -358,7 +523,11 @@ class App:
         if not paths:
             messagebox.showinfo(APP_NAME, "請先拖入或選擇圖片")
             return
-        opts = self._options()
+        try:
+            opts = self._options()
+        except ValueError as e:
+            messagebox.showwarning(APP_NAME, f"尺寸設定有誤：{e}")
+            return
         cached: dict[str, C.Encoded] = {}
         if mode == "compress":
             for p in paths:
@@ -522,7 +691,12 @@ class App:
             path = filedialog.askopenfilename(title="選一張圖來比較", filetypes=[("圖片", exts)])
         if not path:
             return
-        CompareWindow(self, Path(path), self._options())
+        try:
+            opts = self._options()
+        except ValueError as e:
+            messagebox.showwarning(APP_NAME, f"尺寸設定有誤：{e}")
+            return
+        CompareWindow(self, Path(path), opts)
 
 
 class CompareWindow:
@@ -546,7 +720,11 @@ class CompareWindow:
                               font=FONT_B)
         self.head.pack(anchor="w")
         settings = []
-        if opts.max_long_edge:
+        if opts.print_cm:
+            settings.append(f"列印 {opts.print_cm[0]:g}×{opts.print_cm[1]:g} cm、{opts.print_dpi} DPI")
+        elif opts.scale_percent:
+            settings.append(f"縮成 {opts.scale_percent:g}%")
+        elif opts.max_long_edge:
             settings.append(f"長邊 {opts.max_long_edge}")
         settings.append(f"目標 {opts.target_kb} KB 以下" if opts.target_kb else f"品質 {opts.quality}")
         ttk.Label(frm, text="使用目前的設定：" + "、".join(settings), foreground=GRAY).pack(anchor="w")

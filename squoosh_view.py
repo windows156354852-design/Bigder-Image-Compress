@@ -28,7 +28,8 @@ import compressor as C
 
 ORIGINAL = C.Choice("orig", "原圖", "完全沒有壓縮", "檔案最大", "當作比較基準", 0)
 SIDE_FORMATS: list[C.Choice] = [ORIGINAL] + [c for c in C.FORMAT_CHOICES if c.key != "keep"]
-SIZE_MAP = {c.label: v for c, v in C.SIZE_CHOICES}
+SIZE_FIXED = [(c, v) for c, v in C.SIZE_CHOICES if c.key not in C.SIZE_INPUT_KEYS]
+SIZE_MAP = {c.label: v for c, v in SIZE_FIXED}
 
 GREEN, ORANGE, GRAY = "#1b7f3b", "#b45309", "#555555"
 BG = "#2b2b2b"
@@ -85,7 +86,7 @@ class SidePanel(ttk.Frame):
         self.fmt.bind("<<ComboboxSelected>>", lambda _e: self._changed(now=True))
 
         ttk.Label(self, text="尺寸").grid(row=0, column=2, sticky="w")
-        self.size = ttk.Combobox(self, state="readonly", width=16, values=[c.label for c, _ in C.SIZE_CHOICES])
+        self.size = ttk.Combobox(self, state="readonly", width=28, values=[c.label for c, _ in SIZE_FIXED])
         self.size.current(0)
         self.size.grid(row=0, column=3, sticky="ew", padx=(4, 0))
         self.size.bind("<<ComboboxSelected>>", lambda _e: self._changed(now=True))

@@ -81,12 +81,30 @@ FORMAT_CHOICES: list[Choice] = [
            "網站、追求最小檔案", 3),
 ]
 
+# 尺寸選單：value 是「長邊最大像素」；custom / percent / print 三種需要另外輸入數值
 SIZE_CHOICES: list[tuple[Choice, Optional[int]]] = [
-    (Choice("orig", "原尺寸", "保留所有細節，適合印刷", "檔案縮不太小", "印刷、要再修圖"), None),
-    (Choice("3840", "長邊 3840（4K）", "大螢幕看依然清楚", "檔案約是1920的3～4倍", "作品集、大螢幕展示"), 3840),
-    (Choice("2560", "長邊 2560", "清晰度和大小平衡", "手機看不出跟 1920 的差別", "電腦瀏覽、相簿"), 2560),
-    (Choice("1920", "長邊 1920（Full HD）", "最常用，大小省很多", "放大裁切時細節不足", "網路分享、寄信"), 1920),
-    (Choice("1280", "長邊 1280", "檔案很小，上傳很快", "電腦全螢幕看會略糊", "LINE、聊天軟體、表單上傳"), 1280),
+    (Choice("orig", "原尺寸（不縮放）", "保留所有細節", "檔案縮不太小", "印刷、之後還要修圖"), None),
+    (Choice("3840", "長邊 3840 像素（4K 螢幕）", "大螢幕看依然清楚", "檔案約是1920的3～4倍", "作品集、大螢幕展示"), 3840),
+    (Choice("2560", "長邊 2560 像素（2K 螢幕）", "清晰度和大小平衡", "手機上看不出跟1920的差別", "電腦瀏覽、相簿"), 2560),
+    (Choice("1920", "長邊 1920 像素（Full HD・網路分享）", "最常用，檔案省很多", "放大裁切時細節不足", "網路分享、寄信"), 1920),
+    (Choice("1280", "長邊 1280 像素（LINE・表單上傳）", "檔案很小，上傳很快", "電腦全螢幕看會略糊", "LINE、聊天軟體、表單上傳"), 1280),
+    (Choice("1080", "長邊 1080 像素（IG 貼文）", "符合IG貼文寬度，上傳不會被再壓縮", "電腦全螢幕看會略糊", "Instagram、社群貼文"), 1080),
+    (Choice("800", "長邊 800 像素（網頁小圖）", "非常小，網頁載入快", "只適合當小圖或縮圖", "網頁插圖、商品小圖、Email內文"), 800),
+    (Choice("custom", "自訂長邊像素…", "想要多少像素都可以", "需要自己輸入數字", "有指定尺寸要求時"), None),
+    (Choice("percent", "依百分比縮小…", "不用管像素，直接縮成原本的幾成", "每張圖結果尺寸不同", "只想「縮小一半」的時候"), None),
+    (Choice("print", "依列印尺寸…", "輸入公分和DPI，自動算出像素並寫入DPI", "原圖解析度不夠時無法變清楚", "沖洗相片、印名片、海報"), None),
+]
+SIZE_INPUT_KEYS = {"custom", "percent", "print"}
+
+# 常用列印尺寸（寬 × 高，公分；直式）
+PRINT_PRESETS: list[tuple[str, Optional[tuple[float, float]]]] = [
+    ("4×6 吋相片（10.2 × 15.2 cm）", (10.2, 15.2)),
+    ("5×7 吋相片（12.7 × 17.8 cm）", (12.7, 17.8)),
+    ("名片（9 × 5.4 cm）", (5.4, 9.0)),
+    ("A5（14.8 × 21 cm）", (14.8, 21.0)),
+    ("A4（21 × 29.7 cm）", (21.0, 29.7)),
+    ("A3（29.7 × 42 cm）", (29.7, 42.0)),
+    ("自訂", None),
 ]
 
 TARGET_CHOICES: list[tuple[Choice, Optional[int]]] = [
@@ -98,9 +116,9 @@ TARGET_CHOICES: list[tuple[Choice, Optional[int]]] = [
 ]
 
 EXIF_CHOICES: list[tuple[Choice, bool]] = [
-    (Choice("strip", "移除（建議）", "刪除 GPS 位置、相機資訊，保護隱私，檔案也小一點",
+    (Choice("strip", "移除", "刪除GPS位置、相機資訊，保護隱私，檔案也小一點",
             "拍攝日期等資訊也會一併刪除", "分享給別人、上傳網路"), True),
-    (Choice("keep", "保留", "保留拍攝日期、相機設定", "照片可能帶有 GPS 位置，分享時有隱私風險",
+    (Choice("keep", "保留", "保留拍攝日期、相機設定", "照片可能帶有GPS位置，分享時有隱私風險",
             "自己備份、交給需要拍攝資訊的人"), False),
 ]
 
@@ -113,11 +131,17 @@ EXIF_CHOICES: list[tuple[Choice, bool]] = [
 class Options:
     fmt: str = "jpg"                       # keep / jpg / png / webp / avif
     quality: int = 80                      # 1–100
-    max_long_edge: Optional[int] = None    # None = 不縮
+    max_long_edge: Optional[int] = None    # 長邊最大像素（固定尺寸、自訂像素）；None = 不縮
+    scale_percent: Optional[float] = None  # 依百分比縮小，例如 50 = 一半
+    print_cm: Optional[tuple[float, float]] = None  # 依列印尺寸（寬, 高）公分
+    print_dpi: int = 300                   # 列印解析度
     target_kb: Optional[int] = None        # None = 不限
     strip_exif: bool = True
     keep_icc: bool = True                  # v1 固定保留，避免顏色跑掉
     background: tuple[int, int, int] = (255, 255, 255)  # 透明轉 JPG 時的背景色
+
+    def resizes(self) -> bool:
+        return bool(self.max_long_edge or self.scale_percent or self.print_cm)
 
 
 @dataclass
@@ -292,15 +316,43 @@ def prepare_mode(img: Image.Image, out: str, opts: Options, icc: Optional[bytes]
 # 4. 縮放
 # ---------------------------------------------------------------------------
 
-def resize_long_edge(img: Image.Image, max_edge: Optional[int]) -> Image.Image:
-    if not max_edge or max(img.size) <= max_edge:
+def target_size(w: int, h: int, opts: Options) -> tuple[Optional[tuple[int, int]], list[str]]:
+    """算出縮放後的尺寸（不放大）。回傳 (新尺寸或 None＝不縮, 說明)。介面的「即時試算」也用這個。"""
+    notes: list[str] = []
+    scale = 1.0
+    if opts.print_cm:
+        cw, ch = opts.print_cm
+        if (w >= h) != (cw >= ch):              # 圖片和紙張直橫不同 → 紙張轉向配合圖片
+            cw, ch = ch, cw
+        pw, ph = cw / 2.54 * opts.print_dpi, ch / 2.54 * opts.print_dpi
+        scale = min(pw / w, ph / h)
+        if scale >= 1:
+            real_dpi = min(w / (cw / 2.54), h / (ch / 2.54))
+            if real_dpi < opts.print_dpi * 0.95:
+                notes.append(f"原圖解析度不足：印成 {cw:g}×{ch:g} cm 約只有 {real_dpi:.0f} DPI"
+                             f"（目標 {opts.print_dpi}），可能不夠清楚")
+    elif opts.scale_percent:
+        scale = opts.scale_percent / 100
+    elif opts.max_long_edge:
+        scale = opts.max_long_edge / max(w, h)
+    if scale >= 1:
+        return None, notes
+    return (max(1, round(w * scale)), max(1, round(h * scale))), notes
+
+
+def resize_image(img: Image.Image, opts: Options, notes: list[str]) -> Image.Image:
+    new, extra = target_size(img.width, img.height, opts)
+    notes.extend(extra)
+    if new is None:
         return img
-    w, h = img.size
-    scale = max_edge / max(w, h)
-    new = (max(1, round(w * scale)), max(1, round(h * scale)))
     if img.mode == "P":
         img = img.convert("RGBA")
     return img.resize(new, Image.Resampling.LANCZOS)
+
+
+def resize_long_edge(img: Image.Image, max_edge: Optional[int]) -> Image.Image:
+    """舊介面相容：只依長邊縮小。"""
+    return resize_image(img, Options(max_long_edge=max_edge), [])
 
 
 # ---------------------------------------------------------------------------
@@ -427,7 +479,11 @@ def build(img: Image.Image, opts: Options, cancel=None) -> Encoded:
             exif_bytes = exif.tobytes()
 
     work, icc = prepare_mode(img, out, opts, icc, notes)
-    work = resize_long_edge(work, opts.max_long_edge)
+    work = resize_image(work, opts, notes)
+    if opts.print_cm:
+        dpi = (opts.print_dpi, opts.print_dpi)    # 寫入列印 DPI，印刷軟體才會顯示正確的實體尺寸
+        if out in ("webp", "avif"):
+            notes.append(f"{out.upper()} 不記錄 DPI，印刷用途建議改用 JPG 或 PNG")
     _check_cancel(cancel)
 
     quality: Optional[int] = opts.quality if out in LOSSY else None
@@ -459,7 +515,7 @@ def _keep_original(src: Path, enc: Encoded, opts: Options, before: int) -> bool:
     """壓完反而變大：同格式、沒縮尺寸、也不需要清除隱私資訊時，直接保留原檔。"""
     ext = _EXT[enc.out_fmt]
     same_format = src.suffix.lower() in ({".jpg", ".jpeg", ".jpe", ".jfif"} if enc.out_fmt == "jpg" else {ext})
-    return (len(enc.data) >= before and same_format and not opts.max_long_edge
+    return (len(enc.data) >= before and same_format and not opts.resizes()
             and not (opts.strip_exif and _src_has_metadata(src)))
 
 
@@ -626,6 +682,46 @@ def compare_formats(src: Path | str, opts: Options, allow_large: bool = False,
 def save_compare_row(src: Path | str, row: CompareRow) -> Path:
     src = Path(src)
     return write_unique(output_dir_for(src), src.stem, _EXT[row.fmt], row.data)
+
+
+_FORMAT_LABEL = {"JPEG": "JPG", "MPO": "JPG", "HEIF": "HEIC", "TIFF": "TIFF", "PNG": "PNG",
+                 "WEBP": "WebP", "AVIF": "AVIF", "BMP": "BMP", "GIF": "GIF"}
+_MODE_LABEL = {"RGB": "RGB", "RGBA": "RGB＋透明", "CMYK": "CMYK（印刷）", "L": "灰階", "LA": "灰階＋透明",
+               "P": "調色盤", "PA": "調色盤＋透明", "1": "黑白", "I;16": "16 位元灰階", "I": "32 位元灰階"}
+
+
+@dataclass
+class ImageSummary:
+    name: str
+    size: int
+    fmt: str = ""
+    width: int = 0
+    height: int = 0
+    color: str = ""
+    error: str = ""
+
+
+def image_summary(path: Path | str) -> ImageSummary:
+    """讀圖片的基本資料（名稱、大小、格式、尺寸、色彩），只讀檔頭，不會解碼整張圖。"""
+    path = Path(path)
+    info = ImageSummary(name=path.name, size=path.stat().st_size if path.exists() else 0)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", Image.DecompressionBombWarning)
+            with Image.open(path) as im:
+                info.fmt = _FORMAT_LABEL.get(im.format or "", im.format or "未知")
+                w, h = im.size
+                # 手機直拍的照片：顯示轉正後的寬高
+                if im.getexif().get(0x0112) in (5, 6, 7, 8):
+                    w, h = h, w
+                info.width, info.height = w, h
+                mode = im.mode
+                if mode == "P" and "transparency" in im.info:
+                    mode = "PA"
+                info.color = _MODE_LABEL.get(mode, mode)
+    except Exception:
+        info.error = "無法讀取（可能已損壞或不是圖片）"
+    return info
 
 
 def human_size(n: int) -> str:

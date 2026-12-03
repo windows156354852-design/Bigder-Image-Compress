@@ -318,3 +318,52 @@ def test_estimate_errors(folder):
     bad.write_bytes(b"nope")
     res, enc = C.estimate_file(bad, C.Options())
     assert not res.ok and enc is None and res.error
+
+
+# ---------- 目前圖片資訊 ----------
+
+def test_image_summary(folder):
+    src = make_exif_jpg(folder / "s.jpg", orientation=6)   # 存成 400×200，轉正後是 200×400
+    info = C.image_summary(src)
+    assert info.fmt == "JPG" and info.color == "RGB"
+    assert (info.width, info.height) == (200, 400)
+    cmyk = save(noisy_rgb(50, 40).convert("CMYK"), folder / "c.jpg")
+    assert "CMYK" in C.image_summary(cmyk).color
+    bad = folder / "bad.png"
+    bad.write_bytes(b"x")
+    assert C.image_summary(bad).error
+
+
+# ---------- 四種縮放方式 ----------
+
+def test_resize_percent(folder):
+    src = save(noisy_rgb(1000, 600), folder / "p.png")
+    r = C.compress_file(src, C.Options(fmt="jpg", scale_percent=50))
+    with Image.open(r.dst) as im:
+        assert im.size == (500, 300)
+
+
+def test_resize_print_size_sets_dpi_and_matches_orientation(folder):
+    src = save(noisy_rgb(4000, 3000), folder / "photo.jpg", quality=90)   # 橫式
+    # 4×6 吋（直式 10.2×15.2 cm），300 DPI → 自動轉成橫式 15.2×10.2 cm（最大 1795×1205 像素）
+    # 4:3 的照片要完整放進去、不變形 → 高度碰到 1205，寬度 1607
+    r = C.compress_file(src, C.Options(fmt="jpg", print_cm=(10.2, 15.2), print_dpi=300))
+    with Image.open(r.dst) as im:
+        w, h = im.size
+        assert w > h
+        assert abs(h - 1205) <= 1 and w <= 1795 and abs(w / h - 4 / 3) < 0.01
+        assert round(im.info["dpi"][0]) == 300
+
+
+def test_resize_print_low_resolution_warns(folder):
+    src = save(noisy_rgb(800, 600), folder / "small.jpg", quality=90)
+    r = C.compress_file(src, C.Options(fmt="jpg", print_cm=(21.0, 29.7), print_dpi=300))
+    with Image.open(r.dst) as im:
+        assert im.size == (800, 600)            # 不放大
+    assert any("解析度不足" in n for n in r.notes)
+
+
+def test_target_size_preview():
+    assert C.target_size(4032, 3024, C.Options(max_long_edge=1920))[0] == (1920, 1440)
+    assert C.target_size(1000, 500, C.Options(max_long_edge=1920))[0] is None
+    assert C.target_size(1000, 500, C.Options(scale_percent=25))[0] == (250, 125)

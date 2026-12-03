@@ -104,17 +104,12 @@ class SidePanel(ttk.Frame):
             v.grid(row=2, column=col, sticky="w")
             self.values[key] = v
 
-        # 第四列：備註（例如「品質降到最低仍超過目標大小」）＋儲存按鈕
+        # 第四列：備註（例如「品質降到最低仍超過目標大小」）
         bottom = ttk.Frame(self)
         bottom.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(6, 0))
         self.note = ttk.Label(bottom, text="", foreground=GRAY)
         self.note.pack(side="left", fill="x", expand=True)
-        self.save_btn: Optional[ttk.Button] = None
-        if side == "R":
-            self.save_btn = ttk.Button(bottom, text="儲存這個版本", command=lambda: view.save_side(side))
-            self.save_btn.pack(side="right")
-            self.save_btn.state(["disabled"])
-        self.bind("<Configure>", lambda e: self.note.config(wraplength=max(e.width - 160, 100)))
+        self.bind("<Configure>", lambda e: self.note.config(wraplength=max(e.width - 30, 100)))
 
     def show_quality(self, text: str, slider: bool) -> None:
         """右邊：有損格式顯示滑桿；PNG 這類無損格式收起滑桿。"""
@@ -346,7 +341,6 @@ class SquooshView(ttk.Frame):
             self.redraw()
             return
         panel.show_result("計算中…", GRAY)
-        panel.save_btn.state(["disabled"])
         img = self.orig
 
         def work():
@@ -380,15 +374,7 @@ class SquooshView(ttk.Frame):
         panel.set_info(fmt=FMT_NAME.get(enc.out_fmt, enc.out_fmt), dim=f"{size[0]} × {size[1]}",
                        size=C.human_size(n), save=save, save_color=GREEN if ratio >= 0 else ORANGE,
                        note="；".join(notes), note_color=ORANGE if enc.notes else GRAY)
-        panel.save_btn.state(["!disabled"])
         self.redraw()
-
-    def save_side(self, side: str) -> None:
-        st = self.sides[side]
-        if not (self.src and st.data):
-            return
-        dst = C.write_unique(C.output_dir_for(self.src), self.src.stem, C._EXT[st.fmt], st.data)
-        messagebox.showinfo("儲存完成", f"已儲存：\n{dst}")
 
     def _poll(self) -> None:
         try:

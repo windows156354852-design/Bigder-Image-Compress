@@ -675,8 +675,20 @@ class App:
     SEQ_MODES = [("none", "（無）"), ("seq", "序號 01、02…"), ("mdate", "修改日期"), ("today", "今天日期")]
 
     def _build_output_panel(self, parent) -> None:
-        box = ttk.LabelFrame(parent, text=" 輸入與輸出檔案管理 ", padding=(10, 4, 10, 8))
-        box.pack(fill="x")
+        # 標題列：點三角形或標題可以收合；收合時只留一行摘要，清單就能變大
+        head = ttk.Frame(parent)
+        head.pack(fill="x")
+        self.io_toggle = ttk.Button(head, text="▼", width=2, style="Small.TButton", command=self._toggle_io)
+        self.io_toggle.pack(side="left")
+        title = ttk.Label(head, text="輸入與輸出檔案管理", font=FONT_B, cursor="hand2")
+        title.pack(side="left", padx=(6, 0))
+        title.bind("<Button-1>", lambda _e: self._toggle_io())
+        self.io_summary = ttk.Label(head, text="", foreground=GRAY, cursor="hand2")
+        self.io_summary.bind("<Button-1>", lambda _e: self._toggle_io())
+        self.io_open = True
+        box = ttk.Frame(parent, style="Panel.TFrame", padding=(10, 8, 10, 8))   # 圓角卡片（標題在上面那一列）
+        box.pack(fill="x", pady=(4, 0))
+        self.io_box = box
         box.columnconfigure(0, weight=1, uniform="io")
         box.columnconfigure(1, weight=1, uniform="io")
 
@@ -820,6 +832,28 @@ class App:
                 self.name_example.config(text=f"範例：{src.name} → {name}", foreground=BLUE)
         except ValueError as e:
             self.name_example.config(text=f"⚠ {e}", foreground=RED)
+
+        # 收合時顯示的一行摘要
+        if overwrite:
+            where = "⚠ 覆蓋原檔（原圖移到資源回收筒）"
+        elif self.out_mode.get() == "same":
+            where = "輸出：原資料夾"
+        else:
+            where = f"輸出：{d}" + ("" if Path(d).is_absolute() else " 資料夾")
+        name = "" if overwrite else ("｜檔名：自訂規則" if custom_name else "｜檔名：保留原檔名")
+        self.io_summary.config(text=where + name, foreground=RED if overwrite else GRAY)
+
+    def _toggle_io(self) -> None:
+        """收合／展開「輸入與輸出檔案管理」。"""
+        self.io_open = not self.io_open
+        if self.io_open:
+            self.io_box.pack(fill="x", pady=(4, 0), after=self.io_toggle.master)
+            self.io_summary.pack_forget()
+            self.io_toggle.config(text="▼")
+        else:
+            self.io_box.pack_forget()
+            self.io_summary.pack(side="left", padx=(14, 0))
+            self.io_toggle.config(text="▶")
 
     def _confirm_overwrite(self, count: int) -> bool:
         """覆蓋原檔前的確認視窗（一次確認整批）。勾「不再提醒」後，這次開啟程式期間不再詢問。"""

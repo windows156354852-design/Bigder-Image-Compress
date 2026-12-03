@@ -530,3 +530,17 @@ def test_csv_report_opens_in_excel_encoding(folder):
     lines = list(csv.reader(raw.decode("utf-8-sig").splitlines()))
     assert lines[0][0] == "檔名" and lines[1][5] == "50.0"
     assert lines[-1][0] == "合計" and lines[-1][2] == "1 張"
+
+
+def test_csv_report_blocks_formula_injection(tmp_path):
+    """檔名是 =、+、-、@ 開頭時，CSV 裡要加 ' ，Excel 才不會當公式執行。"""
+    import csv
+    rows = [{"name": "=HYPERLINK(\"http://x\")的照片.jpg", "folder": "+cmd", "status": "完成",
+             "before": 2048, "after": 1024, "dst": "@out.jpg", "notes": "-說明"},
+            {"name": "一般照片.jpg", "folder": "C:/圖片", "status": "完成", "before": 0, "after": 0}]
+    out = C.write_csv_report(tmp_path / "r.csv", rows)
+    with open(out, encoding="utf-8-sig", newline="") as f:
+        data = list(csv.reader(f))
+    assert data[1][0].startswith("'=") and data[1][1] == "'+cmd"
+    assert data[1][8] == "'@out.jpg" and data[1][9] == "'-說明"
+    assert data[2][0] == "一般照片.jpg"

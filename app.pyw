@@ -14,6 +14,7 @@ import os
 import queue
 import sys
 import threading
+import warnings
 import tkinter as tk
 from collections import OrderedDict
 from pathlib import Path
@@ -56,12 +57,19 @@ def _sync_colors() -> None:
     squoosh_view.GREEN, squoosh_view.ORANGE, squoosh_view.GRAY = rc["GREEN"], rc["ORANGE"], rc["GRAY"]
 
 
-def make_thumbnail(path: str, box: int, bg: tuple = (40, 46, 54)) -> "Image.Image | None":
-    """產生預覽縮圖：自動轉正，透明的地方鋪棋盤格。大張 JPG 用 draft 快速解碼。"""
+def make_thumbnail(path: str, box: int, bg: tuple = (40, 46, 54)) -> "Image.Image | str | None":
+    """產生預覽縮圖：自動轉正，透明的地方鋪棋盤格。大張 JPG 用 draft 快速解碼。
+    超大圖（超過 Pillow 的安全上限）回傳 "large"、不解碼：只是點一下預覽，不該吃掉好幾 GB 記憶體。"""
     try:
-        with Image.open(path) as im:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", Image.DecompressionBombWarning)   # 下面自己判斷
+            im = Image.open(path)
+        with im:
             if im.format == "JPEG":
-                im.draft("RGB", (box * 2, box * 2))
+                im.draft("RGB", (box * 2, box * 2))   # JPG 可以直接用縮小版解碼，記憶體很少
+            limit = Image.MAX_IMAGE_PIXELS or 0
+            if limit and im.width * im.height > limit:
+                return "large"
             im.load()
             img = ImageOps.exif_transpose(im)
             img = img.copy() if img is im else img
@@ -564,6 +572,11 @@ class App:
         threading.Thread(target=work, daemon=True).start()
 
     def _msg_thumb(self, gen: int, path: str, thumb) -> None:
+        if isinstance(thumb, str):              # 超大圖：不預覽
+            if gen == self._thumb_gen:
+                self._set_preview_image(None)
+                self.preview_info.config(text="圖片超過約 8900 萬像素，為了不佔用大量記憶體不顯示預覽（仍可壓縮）")
+            return
         if thumb is not None:
             self._thumbs[path] = thumb
             while len(self._thumbs) > 60:

@@ -879,6 +879,13 @@ REPORT_COLUMNS = ["檔名", "原始位置", "狀態", "原始大小(KB)", "壓�
                   "輸出格式", "品質", "輸出檔案", "說明"]
 
 
+def _csv_cell(value) -> str:
+    """防止 CSV 公式注入：檔名如果是「=HYPERLINK(...)」這類開頭，Excel 會把它當公式執行。
+    在 = + - @ 和 Tab、換行開頭的文字前加一個 ' ，Excel 就只會當成普通文字顯示。"""
+    text = str(value)
+    return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
+
+
 def write_csv_report(path: Path | str, rows: list[dict]) -> Path:
     """匯出壓縮報表（CSV）。用 UTF-8 BOM 編碼，Excel 直接打開中文也不會亂碼。最後一列是合計。"""
     import csv
@@ -891,11 +898,11 @@ def write_csv_report(path: Path | str, rows: list[dict]) -> Path:
         for r in rows:
             before, after = r.get("before", 0), r.get("after", 0)
             w.writerow([
-                r.get("name", ""), r.get("folder", ""), r.get("status", ""),
+                _csv_cell(r.get("name", "")), _csv_cell(r.get("folder", "")), r.get("status", ""),
                 f"{before / 1024:.1f}" if before else "",
                 f"{after / 1024:.1f}" if after else "",
                 f"{(1 - after / before) * 100:.1f}" if before and after else "",
-                r.get("fmt", ""), r.get("quality", ""), r.get("dst", ""), r.get("notes", ""),
+                r.get("fmt", ""), r.get("quality", ""), _csv_cell(r.get("dst", "")), _csv_cell(r.get("notes", "")),
             ])
         if total_before:
             w.writerow(["合計", "", f"{len([r for r in rows if r.get('after')])} 張",
